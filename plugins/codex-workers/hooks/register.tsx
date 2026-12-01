@@ -555,6 +555,8 @@ type FooterWindow = { label: string; percent: number | null; reset: string }
 const FOOTER_LABEL_WIDTH = 8
 const FOOTER_INDENT = { text: ' '.repeat(FOOTER_LABEL_WIDTH) }
 const FOOTER_GAP = { text: '   ' }
+const FOOTER_RESET_WIDTH = 17
+const FOOTER_WINDOW_WIDTH = 2 + 1 + 10 + 2 + 4 + 2 + FOOTER_RESET_WIDTH
 
 function windowSegments({ label, percent, reset }: FooterWindow): Segment[] {
   const barWidth = 10
@@ -562,11 +564,39 @@ function windowSegments({ label, percent, reset }: FooterWindow): Segment[] {
   const value = bounded === null ? '—' : Math.round(bounded) + '%'
   const filled = Math.round((bounded ?? 0) * barWidth / 100)
   const bar = percent === null ? ' '.repeat(barWidth) : '█'.repeat(filled) + '░'.repeat(barWidth - filled)
-  const resetText = percent !== null && reset ? clip('resets ' + reset, 16) : ''
+  const resetText = percent !== null && reset ? clip('refills ' + reset, FOOTER_RESET_WIDTH) : ''
   return [
     { text: label + ' ' + bar + '  ' },
     { text: value.padStart(4), color: percentColor(percent), dimColor: percent === null },
-    { text: '  ' + resetText.padEnd(16) },
+    { text: '  ' + resetText.padEnd(FOOTER_RESET_WIDTH) },
+  ]
+}
+
+function footerHeader(): Segment[] {
+  const gap = rowWidth([FOOTER_GAP])
+  return [
+    FOOTER_INDENT,
+    { text: '5-hour window'.padEnd(FOOTER_WINDOW_WIDTH + gap), dimColor: true },
+    { text: 'weekly window', dimColor: true },
+  ]
+}
+
+function codexSpareResetRows(codex: CodexUsage, columns: number): Segment[][] {
+  const resets = codex.resets
+  if (!resets || resets.count <= 0) return []
+  const count = '└ Codex spare reset ×' + resets.count
+  const expiry = resets.expires ? ' · expires ' + resets.expires : ''
+  const adviceText = adviceInWords(codex.advice)
+  const color = adviceText ? 'yellow' as const : undefined
+  const oneLine = count + expiry + (adviceText ? ' · ' + adviceText : '')
+  const indent = Array.from(FOOTER_INDENT.text).length
+  if (indent + Array.from(oneLine).length <= columns || !adviceText) {
+    return [clipRow([FOOTER_INDENT, { text: oneLine, color }], columns)]
+  }
+  // Narrow pane: keep the count line whole and give the advice its own line.
+  return [
+    clipRow([FOOTER_INDENT, { text: count + expiry, color }], columns),
+    clipRow([FOOTER_INDENT, { text: adviceText, color }], columns),
   ]
 }
 
@@ -837,29 +867,19 @@ export const register: Register = on => {
       ([['5h', snapshot.fiveHour], ['wk', snapshot.weekly]] as const).map(([label, window]) => ({
         label, percent: window?.percent ?? null, reset: codexReset(label, window?.resets ?? ''),
       }))
-    const footer = [
-      ...footerRows('Claude', claudeWindows, [{ text: 'ctx ' }, percentage(claude.contextPercent)], columns),
-      ...footerRows('Codex', usageWindows(codex), [{ text: codex.status, color: statusColor(codex.status) }], columns),
-      ...(gemini
-        ? footerRows('Gemini', usageWindows(gemini), [{ text: gemini.status, color: statusColor(gemini.status) }], columns)
-        : []),
+    const claudeRows = footerRows('Claude', claudeWindows, [{ text: 'ctx ' }, percentage(claude.contextPercent)], columns)
+    const codexRows = footerRows('Codex', usageWindows(codex), [{ text: codex.status, color: statusColor(codex.status) }], columns)
+    const geminiRows = gemini
+      ? footerRows('Gemini', usageWindows(gemini), [{ text: gemini.status, color: statusColor(gemini.status) }], columns)
+      : []
+    const isWide = [claudeRows, codexRows, geminiRows].some(rows => rows.length === 1)
+    const footer: Segment[][] = [
+      ...(isWide ? [clipRow(footerHeader(), columns)] : []),
+      ...claudeRows,
+      ...codexRows,
+      ...codexSpareResetRows(codex, columns),
+      ...geminiRows,
     ]
-    const resets = codex.resets
-    if (resets && resets.count > 0) {
-      const count = '↺' + resets.count + (resets.count === 1 ? ' banked reset' : ' banked resets')
-      const expiry = resets.expires ? ' · next expires ' + resets.expires : ''
-      const adviceText = adviceInWords(codex.advice)
-      const color = adviceText ? 'yellow' as const : undefined
-      const oneLine = count + expiry + (adviceText ? ' · ' + adviceText : '')
-      const indent = Array.from(FOOTER_INDENT.text).length
-      if (indent + Array.from(oneLine).length <= columns || !adviceText) {
-        footer.push(clipRow([FOOTER_INDENT, { text: oneLine, color }], columns))
-      } else {
-        // Narrow pane: keep the count line whole and give the advice its own line.
-        footer.push(clipRow([FOOTER_INDENT, { text: count + expiry, color }], columns))
-        footer.push(clipRow([FOOTER_INDENT, { text: adviceText, color }], columns))
-      }
-    }
     if (queued > 0) {
       const text = '⧗' + queued + (queued === 1 ? ' queued task' : ' queued tasks')
       footer.push(clipRow([FOOTER_INDENT, { text }], columns))

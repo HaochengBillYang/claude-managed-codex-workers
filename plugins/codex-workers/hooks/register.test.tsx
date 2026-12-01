@@ -662,37 +662,43 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   }
   expect(await waitForRow(/THROTTLE/)).toBe('THROTTLE')
   expect(await waitForRow(/\$ ls/)).toMatch(/impl.*low · ws.*13:20/)
+  const headerRow = (await paneUi.find({ type: 'Box', text: /^ {8}5-hour window/ }))?.text ?? ''
   const claudeRow = (await paneUi.find({ type: 'Box', text: /^Claude {2}5h/ }))?.text ?? ''
   const codexRow = (await paneUi.find({ type: 'Box', text: /^Codex {3}5h/ }))?.text ?? ''
-  const resetsRow = '        ↺2 banked resets · next expires Tue Dec 01 · redeem before expiry'
-  expect(claudeRow).toMatch(/^Claude  5h █{7}░{3}   70%  resets \d{2}:\d{2} {7}wk █{9}░   90%  resets [A-Za-z]{3} \d{2}:\d{2}   ctx 91%$/)
-  expect(codexRow).toBe('Codex   5h █░░░░░░░░░    9%  resets 23:10       wk ██░░░░░░░░   16%  resets Tue 14:49   THROTTLE')
+  const resetsRow = '        └ Codex spare reset ×2 · expires Tue Dec 01 · redeem before expiry'
+  expect(claudeRow).toMatch(/^Claude  5h █{7}░{3}   70%  refills \d{2}:\d{2} {7}wk █{9}░   90%  refills [A-Za-z]{3} \d{2}:\d{2}   ctx 91%$/)
+  expect(codexRow).toBe('Codex   5h █░░░░░░░░░    9%  refills 23:10       wk ██░░░░░░░░   16%  refills Tue 14:49   THROTTLE')
+  expect(headerRow.indexOf('5-hour window')).toBe(claudeRow.indexOf('5h'))
+  expect(headerRow.indexOf('weekly window')).toBe(claudeRow.indexOf('wk'))
+  expect((await paneUi.find({ type: 'Text', text: /^5-hour window/ }))?.props.dimColor).toBe(true)
+  expect((await paneUi.find({ type: 'Text', text: /^weekly window$/ }))?.props.dimColor).toBe(true)
   for (const column of ['5h', 'wk']) {
     expect(claudeRow.indexOf(column)).toBe(codexRow.indexOf(column))
   }
   expect(claudeRow.indexOf('%')).toBe(codexRow.indexOf('%'))
   expect(claudeRow.indexOf('%', claudeRow.indexOf('wk'))).toBe(codexRow.lastIndexOf('%'))
-  expect((await paneUi.find({ type: 'Box', text: /^ {8}↺/ }))?.text).toBe(resetsRow)
+  expect((await paneUi.find({ type: 'Box', text: /^ {8}└/ }))?.text).toBe(resetsRow)
   expect((await paneUi.find({ type: 'Box', text: /^ {8}⧗/ }))?.text).toBe('        ⧗3 queued tasks')
   expect(toasts).toEqual(['Codex: redeem before expiry (↺2 banked)'])
   expect(queueReads).toBe(1)
-  expect((await paneUi.find({ type: 'Text', text: /^↺2 banked resets/ }))?.props.color).toBe('yellow')
+  expect((await paneUi.find({ type: 'Text', text: /^└ Codex spare reset ×2/ }))?.props.color).toBe('yellow')
   expect((await paneUi.find({ type: 'Text', text: /^ 70%$/ }))?.props.color).toBe('yellow')
   expect((await paneUi.find({ type: 'Text', text: /^THROTTLE$/ }))?.props.color).toBe('yellow')
   expect((await paneUi.find({ type: 'Text', text: /^ 90%$/ }))?.props.color).toBe('red')
 
   await paneUi.redraw({ ...pane.props, bodyColumns: 60 })
-  const stackedRows = await paneUi.findAll({ type: 'Box', text: /^(?:Claude|Codex)$|^ {8}(?:5h|wk|ctx|THROTTLE|↺|redeem)/ })
+  expect(await paneUi.find({ type: 'Box', text: /^ {8}5-hour window/ })).toBe(undefined)
+  const stackedRows = await paneUi.findAll({ type: 'Box', text: /^(?:Claude|Codex)$|^ {8}(?:5h|wk|ctx|THROTTLE|└|redeem)/ })
   expect(stackedRows.map(row => row.text)).toEqual([
     'Claude',
-    '        ' + claudeRow.slice(8, 45),
-    '        ' + claudeRow.slice(48, 85),
+    '        ' + claudeRow.slice(8, 46),
+    '        ' + claudeRow.slice(49, 87),
     '        ctx 91%',
     'Codex',
-    '        ' + codexRow.slice(8, 45),
-    '        ' + codexRow.slice(48, 85),
+    '        ' + codexRow.slice(8, 46),
+    '        ' + codexRow.slice(49, 87),
     '        THROTTLE',
-    '        ↺2 banked resets · next expires Tue Dec 01',
+    '        └ Codex spare reset ×2 · expires Tue Dec 01',
     '        redeem before expiry',
   ])
   await paneUi.redraw(pane.props)
@@ -714,8 +720,8 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   tick()
   expect(await waitForRow(/Added fixture tests/)).toMatch(/✓.*13:21/)
   expect(await waitForRow(/^OK$/)).toBe('OK')
-  expect((await paneUi.find({ type: 'Box', text: /^ {8}↺/ }))?.text).toBe('        ↺1 banked reset')
-  expect((await paneUi.find({ type: 'Text', text: /^↺1 banked reset$/ }))?.props.color).toBe(undefined)
+  expect((await paneUi.find({ type: 'Box', text: /^ {8}└/ }))?.text).toBe('        └ Codex spare reset ×1')
+  expect((await paneUi.find({ type: 'Text', text: /^└ Codex spare reset ×1$/ }))?.props.color).toBe(undefined)
   expect(pidChecks).toBe(1)
   expect(tailReads.length).toBe(1)
   expect(usageCalls).toBe(2)
@@ -732,7 +738,7 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   expect(await waitForRow(/^42%$/)).toBe('42%')
   expect(queueReads).toBe(2)
   expect(await paneUi.find({ type: 'Box', text: /^ {8}⧗/ })).toBe(undefined)
-  const placeholder = (label: string) => label + ' '.repeat(16) + '—' + ' '.repeat(18)
+  const placeholder = (label: string) => label + ' '.repeat(16) + '—' + ' '.repeat(19)
   expect((await paneUi.find({ type: 'Box', text: /^Claude {2}5h/ }))?.text)
     .toBe('Claude  ' + placeholder('5h') + '   ' + placeholder('wk') + '   ctx 42%')
   expect(claudeUsageCalls).toBe(2)
@@ -793,12 +799,12 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   }
   await advance('STATUS=BLOCKED RESETS=2 ADVICE=REDEEM_BEFORE_EXPIRY', /^BLOCKED$/)
   expect(toasts).toEqual([firstAdvice, firstAdvice])
-  await advance('STATUS=OK RESETS=2 ADVICE=REDEEM_RECOMMENDED', /banked resets · redeem recommended/)
+  await advance('STATUS=OK RESETS=2 ADVICE=REDEEM_RECOMMENDED', /Codex spare reset ×2 · redeem recommended/)
   expect(toasts).toEqual([firstAdvice, firstAdvice, reset, changedAdvice])
-  await advance('STATUS=OK RESETS=3 ADVICE=REDEEM_RECOMMENDED', /↺3 banked resets/)
+  await advance('STATUS=OK RESETS=3 ADVICE=REDEEM_RECOMMENDED', /└ Codex spare reset ×3/)
   expect(toasts).toEqual([firstAdvice, firstAdvice, reset, changedAdvice])
   await advance('STATUS=BLOCKED', /^BLOCKED$/)
-  expect(await paneUi.find({ type: 'Box', text: /^ {8}↺/ })).toBe(undefined)
+  expect(await paneUi.find({ type: 'Box', text: /^ {8}└/ })).toBe(undefined)
   expect((await paneUi.find({ type: 'Box', text: /^ {8}⧗/ }))?.text).toBe('        ⧗3 queued tasks')
   await advance('STATUS=THROTTLE', /^THROTTLE$/)
   expect(toasts).toEqual([firstAdvice, firstAdvice, reset, changedAdvice, reset])
@@ -813,7 +819,7 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   const restartedTimer = new Promise<void>(resolve => { timerRegistered = resolve })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await restartedTimer
-  await advance('STATUS=OK RESETS=4 ADVICE=REDEEM_RECOMMENDED', /↺4 banked resets/)
+  await advance('STATUS=OK RESETS=4 ADVICE=REDEEM_RECOMMENDED', /└ Codex spare reset ×4/)
   expect(toasts).toEqual(expectedToasts)
 
   // Missing gemini-usage.sh renders nothing Gemini-related.
@@ -828,19 +834,39 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   const geminiRow = await waitForRow(/^Gemini/)
   const geminiFullRow = (await paneUi.find({ type: 'Box', text: /^Gemini {2}5h/ }))?.text ?? ''
   expect(geminiRow).toBe('Gemini  ')
-  expect(geminiFullRow).toBe('Gemini  5h ░░░░░░░░░░    4%  resets 06:49       wk ░░░░░░░░░░    2%  resets Tue 01:49   OK')
+  expect(geminiFullRow).toBe('Gemini  5h ░░░░░░░░░░    4%  refills 06:49       wk ░░░░░░░░░░    2%  refills Tue 01:49   OK')
+  const headerNow = (await paneUi.find({ type: 'Box', text: /^ {8}5-hour window/ }))?.text ?? ''
   const claudeRowNow = (await paneUi.find({ type: 'Box', text: /^Claude {2}5h/ }))?.text ?? ''
   const codexRowNow = (await paneUi.find({ type: 'Box', text: /^Codex {3}5h/ }))?.text ?? ''
+  expect(headerNow.indexOf('5-hour window')).toBe(claudeRowNow.indexOf('5h'))
+  expect(headerNow.indexOf('weekly window')).toBe(claudeRowNow.indexOf('wk'))
   for (const row of [codexRowNow, geminiFullRow]) {
     expect(row.indexOf('5h')).toBe(claudeRowNow.indexOf('5h'))
     expect(row.indexOf('wk')).toBe(claudeRowNow.indexOf('wk'))
     expect(row.indexOf('%')).toBe(claudeRowNow.indexOf('%'))
     expect(row.lastIndexOf('%')).toBe(claudeRowNow.indexOf('%', claudeRowNow.indexOf('wk')))
   }
+  const footerBoxes = (await paneUi.findAll({
+    type: 'Box',
+    text: /^(?: {8}5-hour window|Claude {2}|Codex {3}| {8}└|Gemini {2})/,
+  })).map(row => row.text)
+  const codexIdx = footerBoxes.findIndex(text => text.startsWith('Codex   '))
+  const spareIdx = footerBoxes.findIndex(text => text.startsWith('        └ Codex spare reset'))
+  const geminiIdx = footerBoxes.findIndex(text => text.startsWith('Gemini  '))
+  expect(codexIdx).toBeGreaterThan(0)
+  expect(spareIdx).toBe(codexIdx + 1)
+  expect(geminiIdx).toBe(spareIdx + 1)
+  for (const line of footerBoxes) {
+    expect(line).not.toMatch(/\bresets\b/)
+  }
   await paneUi.redraw({ ...pane.props, bodyColumns: 60 })
-  const geminiStacked = (await paneUi.findAll({ type: 'Box', text: /^Gemini$|^ {8}(?:5h|wk|OK$)/ }))
+  const geminiStacked = (await paneUi.findAll({ type: 'Box', text: /^Gemini$|^ {8}(?:5h|wk|OK$|└ Codex spare reset)/ }))
   expect(geminiStacked.some(row => row.text === 'Gemini')).toBe(true)
   expect(geminiStacked.some(row => row.text === '        OK')).toBe(true)
+  const narrowSpareIdx = geminiStacked.findIndex(row => row.text.startsWith('        └ Codex spare reset'))
+  const narrowGeminiIdx = geminiStacked.findIndex(row => row.text === 'Gemini')
+  expect(narrowSpareIdx).toBeGreaterThanOrEqual(0)
+  expect(narrowSpareIdx).toBeLessThan(narrowGeminiIdx)
   await paneUi.redraw(pane.props)
 
   await bandUi.redraw({ ...band.props, bodyColumns: 160 })
