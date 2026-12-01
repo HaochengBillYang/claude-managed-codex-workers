@@ -85,6 +85,7 @@ check "Colab LLM batch runner tests" bash tests/test_colab_llm.sh
 check "Colab GPU runner tests" bash tests/test_colab_gpu.sh
 check "Kaggle usage tests" bash tests/test_kaggle_usage.sh
 check "Kaggle GPU runner tests" bash tests/test_kaggle_gpu.sh
+check "compute usage tests" bash tests/test_compute_usage.sh
 check "claude plugin validate ." claude plugin validate .
 check "claude plugin test plugins/codex-workers" claude plugin test plugins/codex-workers
 

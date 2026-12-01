@@ -59,6 +59,8 @@ jobs:
         run: bash tests/test_kaggle_usage.sh
       - name: Test the Kaggle GPU runner
         run: bash tests/test_kaggle_gpu.sh
+      - name: Test compute usage
+        run: bash tests/test_compute_usage.sh
       - uses: actions/setup-node@v4
         with:
           node-version: '24'

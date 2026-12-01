@@ -5,6 +5,11 @@ import type {
   ClaudeUsage,
   ClaudeUsageWindow,
   CodexUsage,
+  ColabCompute,
+  ComputeUsage,
+  KaggleCompute,
+  KaggleQuotaWindow,
+  LocalCompute,
   RunRecord,
   RunStatus,
   UsageWindow,
@@ -18,6 +23,7 @@ const TITLE = 'Codex workers'
 let RUNS_DIR = ''
 let USAGE_SCRIPT = ''
 let GEMINI_USAGE_SCRIPT = ''
+let COMPUTE_USAGE_SCRIPT = ''
 const RUN_FILE = /^\d{8}-\d{6}-\d+\.json$/
 const TAIL_BYTES = 64 * 1024
 const PANE_WINDOW = 30 * 60
@@ -26,6 +32,9 @@ const SPINNER = Array.from('⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏')
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 const DRIFT_INTERVAL = 60
 const QUEUE_INTERVAL = 5
+const COMPUTE_INTERVAL = 300
+const COMPUTE_TIMEOUT_MS = 60_000
+const COMPUTE_STALE_SECONDS = 15 * 60
 const UNKNOWN_USAGE: CodexUsage = {
   fiveHour: null,
   weekly: null,
@@ -44,6 +53,8 @@ const geminiUsage = atom({ plugin: 'codex-workers', key: 'geminiUsage' } as cons
   null as CodexUsage | null, { shape: 'gemini-usage-1' })
 const claudeUsage = atom({ plugin: 'codex-workers', key: 'claudeUsage' } as const,
   { fiveHour: null, weekly: null, contextPercent: null, costUsd: null }, { shape: 'claude-usage-1' })
+const compute = atom({ plugin: 'codex-workers', key: 'compute' } as const,
+  null as ComputeUsage | null, { shape: 'compute-1' })
 const seenIds = atom({ plugin: 'codex-workers', key: 'seenIds' } as const,
   [], { shape: 'seen-1' })
 const drift = atom({ plugin: 'codex-workers', key: 'drift' } as const, null)
@@ -60,10 +71,11 @@ async function openPane($: EngineInterface) {
 }
 
 async function readRenderState($: EngineInterface) {
-  const [{ workers, now }, codex, gemini, claude, versionDrift, { queued }] = await Promise.all([
+  const [{ workers, now }, codex, gemini, claude, versionDrift, { queued }, computeSnapshot] = await Promise.all([
     read($, runs), read($, usage), read($, geminiUsage), read($, claudeUsage), read($, drift), read($, queue),
+    read($, compute),
   ])
-  return { workers, now, codex, gemini, claude, versionDrift, queued }
+  return { workers, now, codex, gemini, claude, versionDrift, queued, compute: computeSnapshot }
 }
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -129,26 +141,35 @@ export function parseRun(text: string, id: string): RunRecord | undefined {
   const run = json(text)
   if (!run || run.id !== id) return undefined
   const { name, batch, engine, effort, model, sandbox, pid, status, started_at, ended_at,
-    exit_code, events, result, brief, failure, handed_off_to } = run
+    exit_code, events, result, brief, failure, handed_off_to, out, quota } = run
+  const validEngine = engine === 'codex' || engine === 'gemini' || engine === 'colab' || engine === 'kaggle'
+  const isGpu = engine === 'colab' || engine === 'kaggle'
+  const hasEffort = effort === 'low' || effort === 'medium' || effort === 'high'
+  const hasSandbox = sandbox === 'read-only' || sandbox === 'workspace-write'
+  const hasEvents = typeof events === 'string' && events.startsWith('/')
+  const hasResult = typeof result === 'string' && result.startsWith('/')
   if (typeof name !== 'string' || typeof batch !== 'string'
-    || (effort !== 'low' && effort !== 'medium' && effort !== 'high')
-    || (sandbox !== 'read-only' && sandbox !== 'workspace-write')
+    || (!isGpu && (!hasEffort || !hasSandbox || !hasEvents || !hasResult))
     || typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0
     || (status !== 'running' && status !== 'done' && status !== 'failed' && status !== 'killed')
     || typeof started_at !== 'number' || !Number.isFinite(started_at)
     || (ended_at !== null && (typeof ended_at !== 'number' || !Number.isFinite(ended_at)))
-    || (exit_code !== null && (typeof exit_code !== 'number' || !Number.isInteger(exit_code)))
-    || typeof events !== 'string' || !events.startsWith('/')
-    || typeof result !== 'string' || !result.startsWith('/')) return undefined
+    || (exit_code !== null && (typeof exit_code !== 'number' || !Number.isInteger(exit_code)))) return undefined
   return {
-    id, name, batch, effort,
-    ...(engine === 'codex' || engine === 'gemini' ? { engine } : {}),
+    id, name, batch,
+    ...(validEngine ? { engine } : {}),
+    ...(hasEffort ? { effort } : {}),
     // Older records have no model; keep them and simply omit it.
     ...(typeof model === 'string' && model ? { model } : {}),
-    sandbox, pid, status, started_at, ended_at, exit_code, events, result,
+    ...(hasSandbox ? { sandbox } : {}),
+    pid, status, started_at, ended_at, exit_code,
+    ...(hasEvents ? { events } : {}),
+    ...(hasResult ? { result } : {}),
     ...(typeof brief === 'string' && brief ? { brief } : {}),
     ...(typeof failure === 'string' && failure ? { failure } : {}),
     ...(typeof handed_off_to === 'string' && handed_off_to ? { handed_off_to } : {}),
+    ...(typeof out === 'string' && out ? { out } : {}),
+    ...(typeof quota === 'string' && quota ? { quota } : {}),
   }
 }
 
@@ -304,11 +325,13 @@ function countStatuses(workers: Worker[]) {
   return { running, done, failed, killed, lost }
 }
 
-function workerEngine(worker: Worker): 'codex' | 'gemini' {
-  return worker.record.engine === 'gemini' ? 'gemini' : 'codex'
+function workerEngine(worker: Worker): 'codex' | 'gemini' | 'gpu' {
+  if (worker.record.engine === 'gemini') return 'gemini'
+  if (worker.record.engine === 'colab' || worker.record.engine === 'kaggle') return 'gpu'
+  return 'codex'
 }
 
-export function bandCounts(workers: Worker[], now: number, engine?: 'codex' | 'gemini') {
+export function bandCounts(workers: Worker[], now: number, engine?: 'codex' | 'gemini' | 'gpu') {
   return countStatuses(workers.filter(worker =>
     (engine === undefined || workerEngine(worker) === engine)
     && isCurrent(worker, endedAt => now - endedAt < BAND_WINDOW)))
@@ -398,9 +421,11 @@ async function readWorker(
 ): Promise<Worker> {
   const previous = prior?.record.pid === record.pid ? prior : undefined
   if (record.status !== 'running') {
-    const resultLine = prior?.record.result === record.result && prior.resultLine
-      ? prior.resultLine
-      : await $.fs.read(record.result, { offset: 0, length: 4096 }).then(firstLine).catch(() => '')
+    const resultLine = !record.result
+      ? ''
+      : prior?.record.result === record.result && prior.resultLine
+        ? prior.resultLine
+        : await $.fs.read(record.result, { offset: 0, length: 4096 }).then(firstLine).catch(() => '')
     return { record, resultLine, activity: '', lostAt: null }
   }
 
@@ -408,7 +433,7 @@ async function readWorker(
     ? await checkPid($, record.pid).catch(() => undefined)
     : undefined
   const lostAt = applyLiveness(record, previous?.lostAt ?? null, alive, now)
-  const activity = lostAt === null
+  const activity = lostAt === null && record.events
     ? await readActivity($, record.events).catch(() => undefined)
     : undefined
   return {
@@ -443,7 +468,7 @@ export function workerRow(worker: Worker, now: number, columns: number, nameWidt
   const { record } = worker
   const status = workerStatus(worker)
   const elapsed = formatElapsed(record.started_at, finishedAt(worker) ?? now)
-  const sandbox = record.sandbox === 'workspace-write' ? 'ws' : 'ro'
+  const isGpu = record.engine === 'colab' || record.engine === 'kaggle'
   const activity = status === 'running' ? worker.activity
     : status === 'lost' ? 'pid ' + record.pid + ' gone'
     : record.failure === 'rate_limit' && record.handed_off_to
@@ -451,8 +476,16 @@ export function workerRow(worker: Worker, now: number, columns: number, nameWidt
       : worker.resultLine || (record.exit_code === null ? 'exit unknown' : 'exit ' + record.exit_code)
   const name = clip(displayName(record), nameWidth)
   const padding = ' '.repeat(nameWidth - Array.from(name).length + 2)
-  const effort = record.model ? record.effort + ' · ' + shortModel(record.model) : record.effort
-  const details = effort + ' · ' + sandbox + '  ' + elapsed
+  let details: string
+  if (isGpu) {
+    const tag = record.model ? record.engine + ' ' + record.model : record.engine!
+    details = tag + '  ' + elapsed
+  } else {
+    const sandbox = record.sandbox === 'workspace-write' ? 'ws' : 'ro'
+    const effortBase = record.effort ?? ''
+    const effort = record.model ? effortBase + ' · ' + shortModel(record.model) : effortBase
+    details = effort + (record.sandbox ? ' · ' + sandbox : '') + '  ' + elapsed
+  }
   return clip('  ' + glyph(status, now) + ' ' + name + padding + details
     + (activity ? '   ' + activity : ''), columns)
 }
@@ -517,6 +550,7 @@ export function layoutBand(
 ): Segment[] {
   const codexSummary = summarizeCounts(bandCounts(workers, now, 'codex'), now) || 'idle'
   const geminiSummary = summarizeCounts(bandCounts(workers, now, 'gemini'), now)
+  const gpuSummary = summarizeCounts(bandCounts(workers, now, 'gpu'), now)
   const context = [{ text: ' ctx ' }, percentage(claude.contextPercent)]
   const claudeFiveHour = percentage(claude.fiveHour?.percent ?? null)
   const claudeWeekly = percentage(claude.weekly?.percent ?? null)
@@ -540,29 +574,40 @@ export function layoutBand(
     { text: (geminiSummary ? ' ' + geminiSummary + ' ·' : '') + ' 5h ' }, percentage(gemini.fiveHour?.percent ?? null),
     { text: ' · wk ' }, percentage(gemini.weekly?.percent ?? null),
   ] : []
+  const gpuTail: Segment[] = gpuSummary ? [
+    { text: ' │ ' }, { text: 'GPU ' + gpuSummary },
+  ] : []
   const hint = { text: ' │ /codex-workers' }
   const notice: Segment[] = versionDrift ? [{ text: ' │ update ready: /reload-plugins', color: 'yellow' }] : []
   const full = [...claudeHead, ...(hasClaudeWindows ? [{ text: ' ·' }, ...context] : []), ...codexTail]
-  const wide = [...full, ...geminiTail, hint, ...notice]
+  const wide = [...full, ...geminiTail, ...gpuTail, hint, ...notice]
   if (queued > 0) {
-    const withQueue = [...full, { text: ' · ⧗' + queued }, ...geminiTail, hint, ...notice]
+    const withQueue = [...full, { text: ' · ⧗' + queued }, ...geminiTail, ...gpuTail, hint, ...notice]
     if (rowWidth(withQueue) <= columns) return withQueue
   }
   if (rowWidth(wide) <= columns) return wide
   if (versionDrift) {
-    const withContext = [...full, ...geminiTail, ...notice]
+    const withContext = [...full, ...geminiTail, ...gpuTail, ...notice]
     if (rowWidth(withContext) <= columns) return withContext
-    if (geminiTail.length) {
-      const withoutContext = [...claudeHead, ...codexTail, ...geminiTail, ...notice]
+    if (geminiTail.length || gpuTail.length) {
+      const withoutContext = [...claudeHead, ...codexTail, ...geminiTail, ...gpuTail, ...notice]
       if (rowWidth(withoutContext) <= columns) return withoutContext
+      if (geminiTail.length && gpuTail.length) {
+        const withoutGpu = [...claudeHead, ...codexTail, ...geminiTail, ...notice]
+        if (rowWidth(withoutGpu) <= columns) return withoutGpu
+      }
     }
   } else {
-    if (geminiTail.length) {
-      const withoutContext = [...claudeHead, ...codexTail, ...geminiTail, hint]
+    if (geminiTail.length || gpuTail.length) {
+      const withoutContext = [...claudeHead, ...codexTail, ...geminiTail, ...gpuTail, hint]
       if (rowWidth(withoutContext) <= columns) return withoutContext
+      if (geminiTail.length && gpuTail.length) {
+        const withoutGpu = [...claudeHead, ...codexTail, ...geminiTail, hint]
+        if (rowWidth(withoutGpu) <= columns) return withoutGpu
+      }
     }
-    const withoutGemini = [...claudeHead, ...codexTail, hint]
-    if (rowWidth(withoutGemini) <= columns) return withoutGemini
+    const withoutExtras = [...claudeHead, ...codexTail, hint]
+    if (rowWidth(withoutExtras) <= columns) return withoutExtras
   }
   const withoutHint = [...claudeHead, ...codexTail, ...notice]
   if (rowWidth(withoutHint) <= columns) return withoutHint
@@ -650,6 +695,238 @@ function footerRows(
     clipRow([{ text: label }], columns),
     ...[...cells, tail].map(part => clipRow([FOOTER_INDENT, ...part], columns)),
   ]
+}
+
+const COMPUTE_LABEL_WIDTH = 13
+const COMPUTE_LEFT_WIDTH = 14
+
+function finiteNum(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function stringList(value: unknown): string[] | undefined {
+  return Array.isArray(value) && value.every(item => typeof item === 'string')
+    ? value as string[]
+    : undefined
+}
+
+function parseQuotaWindow(raw: unknown): KaggleQuotaWindow | undefined {
+  const win = object(raw)
+  if (!win) return undefined
+  const remaining = finiteNum(win.remaining_h)
+  if (remaining === undefined || remaining < 0) return undefined
+  const used = finiteNum(win.used_h) ?? null
+  const total = finiteNum(win.total_h) ?? null
+  const refreshAt = typeof win.refresh_at === 'string' && win.refresh_at ? win.refresh_at : null
+  return { used_h: used, remaining_h: remaining, total_h: total, refresh_at: refreshAt }
+}
+
+function parseKaggleCompute(raw: unknown): KaggleCompute | undefined {
+  const k = object(raw)
+  if (!k) return undefined
+  if (typeof k.error === 'string') return { error: k.error }
+  const gpu = parseQuotaWindow(k.gpu)
+  if (!gpu || (k.status !== 'OK' && k.status !== 'THROTTLE' && k.status !== 'BLOCKED')) return undefined
+  const tpu = k.tpu === null || k.tpu === undefined ? null : parseQuotaWindow(k.tpu) ?? null
+  return { gpu, ...(tpu !== null ? { tpu } : {}), status: k.status }
+}
+
+function parseColabCompute(raw: unknown): ColabCompute | undefined {
+  const c = object(raw)
+  if (!c) return undefined
+  if (typeof c.error === 'string') return { error: c.error }
+  const paidUnits = finiteNum(c.paid_units)
+  const ratePerH = finiteNum(c.rate_per_h)
+  const activeSessions = finiteNum(c.active_sessions)
+  const eligibleGpus = stringList(c.eligible_gpus)
+  const eligibleTpus = stringList(c.eligible_tpus)
+  const freeQuota = finiteNum(c.free_quota)
+  const freeRefillAt = finiteNum(c.free_refill_at)
+  return {
+    ...(paidUnits !== undefined ? { paid_units: paidUnits } : {}),
+    ...(ratePerH !== undefined ? { rate_per_h: ratePerH } : {}),
+    ...(activeSessions !== undefined ? { active_sessions: activeSessions } : {}),
+    ...(eligibleGpus !== undefined ? { eligible_gpus: eligibleGpus } : {}),
+    ...(eligibleTpus !== undefined ? { eligible_tpus: eligibleTpus } : {}),
+    ...(freeQuota !== undefined ? { free_quota: freeQuota } : {}),
+    ...(freeRefillAt !== undefined ? { free_refill_at: freeRefillAt } : {}),
+  }
+}
+
+function parseLocalCompute(raw: unknown): LocalCompute | undefined {
+  const l = object(raw)
+  if (!l) return undefined
+  if (typeof l.error === 'string') return { error: l.error }
+  const cpus = finiteNum(l.cpus)
+  const load1 = finiteNum(l.load1)
+  const cpuPct = finiteNum(l.cpu_pct)
+  const memUsedPct = finiteNum(l.mem_used_pct)
+  if (cpus === undefined || load1 === undefined || cpuPct === undefined
+    || memUsedPct === undefined || typeof l.cuda !== 'boolean') return undefined
+  return {
+    cpus, load1, cpu_pct: cpuPct, mem_used_pct: memUsedPct, cuda: l.cuda,
+    ...(typeof l.note === 'string' && l.note ? { note: l.note } : {}),
+  }
+}
+
+export function parseCompute(text: string): ComputeUsage | null {
+  const data = json(text)
+  if (!data) return null
+  const fetchedAt = finiteNum(data.fetched_at)
+  if (fetchedAt === undefined) return null
+  const kaggle = parseKaggleCompute(data.kaggle)
+  const colab = parseColabCompute(data.colab)
+  const local = parseLocalCompute(data.local)
+  return {
+    fetched_at: fetchedAt,
+    ...(kaggle ? { kaggle } : {}),
+    ...(colab ? { colab } : {}),
+    ...(local ? { local } : {}),
+  }
+}
+
+function formatHours(hours: number): string {
+  return String(Number(hours.toFixed(2)))
+}
+
+function formatTpuName(tpu: string): string {
+  const match = tpu.match(/^V(\d+)E\d*$/i)
+  return match ? 'TPU v' + match[1] + 'e' : 'TPU ' + tpu
+}
+
+function joinParts(parts: Segment[][]): Segment[] {
+  return parts.flatMap((part, index) => index === 0 ? part : [{ text: ' · ' }, ...part])
+}
+
+function wrapComputeParts(label: string, parts: Segment[][], columns: number): Segment[][] {
+  if (parts.length === 0) return []
+  const wide: Segment[] = [{ text: label.padEnd(COMPUTE_LABEL_WIDTH) }, ...joinParts(parts)]
+  if (rowWidth(wide) <= columns) return [wide]
+  const rows: Segment[][] = [clipRow([{ text: label }], columns)]
+  let current: Segment[] = [FOOTER_INDENT]
+  let currentWidth = rowWidth(current)
+  for (const part of parts) {
+    const partWidth = rowWidth(part)
+    if (current.length > 1 && currentWidth + 3 + partWidth <= columns) {
+      current.push({ text: ' · ' }, ...part)
+      currentWidth += 3 + partWidth
+    } else {
+      if (current.length > 1) rows.push(clipRow(current, columns))
+      current = [FOOTER_INDENT, ...part]
+      currentWidth = rowWidth(current)
+    }
+  }
+  if (current.length > 1) rows.push(clipRow(current, columns))
+  return rows
+}
+
+function kaggleRows(kaggle: KaggleCompute, nowMs: number, columns: number): Segment[][] {
+  if ('error' in kaggle) {
+    return [clipRow([{ text: 'Kaggle'.padEnd(COMPUTE_LABEL_WIDTH), dimColor: true }, { text: 'unavailable', dimColor: true }], columns)]
+  }
+  const entries: [string, KaggleQuotaWindow, 'OK' | 'THROTTLE' | 'BLOCKED' | undefined][] = [
+    ['Kaggle GPU', kaggle.gpu, kaggle.status],
+    ...(kaggle.tpu ? [['Kaggle TPU', kaggle.tpu, undefined] as [string, KaggleQuotaWindow, undefined]] : []),
+  ]
+  return entries.flatMap(([label, win, status]) => {
+    const usedHours = win.used_h !== null ? win.used_h
+      : win.total_h !== null ? Math.max(0, win.total_h - win.remaining_h) : null
+    const usedPct = usedHours !== null && win.total_h !== null && win.total_h > 0
+      ? (usedHours / win.total_h) * 100
+      : null
+    const quotaColor = percentColor(usedPct)
+    const quotaText = win.total_h !== null
+      ? formatHours(win.remaining_h) + '/' + formatHours(win.total_h) + ' h'
+      : formatHours(win.remaining_h) + ' h'
+    const refillText = formatClaudeReset(win.refresh_at, nowMs)
+    const labelColor = status ? statusColor(status) : undefined
+    const statusSeg: Segment[] = status && status !== 'OK'
+      ? [{ text: '  ' + status, color: statusColor(status) }]
+      : []
+    const wide: Segment[] = [
+      { text: label.padEnd(COMPUTE_LABEL_WIDTH), color: labelColor },
+      { text: quotaText.padEnd(COMPUTE_LEFT_WIDTH), color: quotaColor },
+      ...(refillText ? [{ text: refillText }] : []),
+      ...statusSeg,
+    ]
+    if (rowWidth(wide) <= columns) return [wide]
+    const stacked: Segment[] = [
+      FOOTER_INDENT,
+      { text: quotaText, color: quotaColor },
+      ...(refillText ? [{ text: '  refills ' + refillText }] : []),
+      ...statusSeg,
+    ]
+    if (rowWidth(stacked) <= columns) {
+      return [clipRow([{ text: label, color: labelColor }], columns), stacked]
+    }
+    return [
+      clipRow([{ text: label, color: labelColor }], columns),
+      clipRow([FOOTER_INDENT, { text: quotaText, color: quotaColor }, ...statusSeg], columns),
+      ...(refillText ? [clipRow([FOOTER_INDENT, { text: 'refills ' + refillText }], columns)] : []),
+    ]
+  })
+}
+
+export function computeFooterRows(
+  snapshot: ComputeUsage | null, nowMs: number, columns: number,
+): Segment[][] {
+  if (!snapshot) return []
+  const stale = nowMs / 1000 - snapshot.fetched_at > COMPUTE_STALE_SECONDS
+  const hasKaggleQuota = snapshot.kaggle !== undefined && !('error' in snapshot.kaggle)
+  const staleSeg: Segment[] = stale ? [{ text: '  stale', color: 'yellow' }] : []
+  const wideHeader: Segment[] = hasKaggleQuota
+    ? [
+        { text: 'Compute'.padEnd(COMPUTE_LABEL_WIDTH) },
+        { text: 'left'.padEnd(COMPUTE_LEFT_WIDTH), dimColor: true },
+        { text: 'refills', dimColor: true },
+        ...staleSeg,
+      ]
+    : [{ text: 'Compute' }, ...staleSeg]
+  const kRows = snapshot.kaggle ? kaggleRows(snapshot.kaggle, nowMs, columns) : []
+  // Column labels only make sense when the Kaggle rows are laid out in columns (one wide
+  // row each: label + values). Stacked rows start with a lone label segment.
+  const kaggleInColumns = kRows.length > 0 && kRows.every(row => row.length > 1 && row[0] !== FOOTER_INDENT)
+  const header = hasKaggleQuota && kaggleInColumns && rowWidth(wideHeader) <= columns
+    ? wideHeader
+    : clipRow([{ text: 'Compute' }, ...staleSeg], columns)
+
+  const rows: Segment[][] = [header, ...kRows]
+
+  if (snapshot.colab) {
+    if ('error' in snapshot.colab) {
+      rows.push(clipRow([{ text: 'Colab'.padEnd(COMPUTE_LABEL_WIDTH), dimColor: true }, { text: 'unavailable', dimColor: true }], columns))
+    } else {
+      const c = snapshot.colab
+      const parts: Segment[][] = []
+      const unitsText = typeof c.paid_units === 'number' && c.paid_units > 0
+        ? 'units ' + formatHours(c.paid_units)
+        : 'free'
+      parts.push([{ text: unitsText }])
+      if (c.eligible_gpus?.length) parts.push([{ text: c.eligible_gpus.join(', ') }])
+      if (c.eligible_tpus?.length) parts.push([{ text: c.eligible_tpus.map(formatTpuName).join(', ') }])
+      if (typeof c.active_sessions === 'number') {
+        parts.push([{ text: c.active_sessions === 1 ? '1 session' : c.active_sessions + ' sessions' }])
+      }
+      rows.push(...wrapComputeParts('Colab', parts, columns))
+    }
+  }
+
+  if (snapshot.local) {
+    if ('error' in snapshot.local) {
+      rows.push(clipRow([{ text: 'Local'.padEnd(COMPUTE_LABEL_WIDTH), dimColor: true }, { text: 'unavailable', dimColor: true }], columns))
+    } else {
+      const l = snapshot.local
+      const label = l.note?.includes('Apple') ? 'This Mac' : 'Local'
+      const parts: Segment[][] = [
+        [{ text: 'CPU ' }, { text: Math.round(l.cpu_pct) + '%', color: percentColor(l.cpu_pct) }, { text: ' of ' + l.cpus }],
+        [{ text: 'RAM ' }, { text: Math.round(l.mem_used_pct) + '%', color: percentColor(l.mem_used_pct) }],
+        [{ text: l.cuda ? 'CUDA' : 'no CUDA' }],
+      ]
+      rows.push(...wrapComputeParts(label, parts, columns))
+    }
+  }
+
+  return rows
 }
 
 /** On-disk Claude usage for budgeting scripts (claude-budget.sh): percentages and reset epochs. */
@@ -763,6 +1040,7 @@ export const register: Register = on => {
       RUNS_DIR = home + '/.claude/codex-runs'
       USAGE_SCRIPT = home + '/.claude/skills/codex/scripts/codex-usage.sh'
       GEMINI_USAGE_SCRIPT = home + '/.claude/skills/codex/scripts/gemini-usage.sh'
+      COMPUTE_USAGE_SCRIPT = home + '/.claude/skills/codex/scripts/compute-usage.sh'
       usageFile = usageFileState(home + '/.claude/claude-usage.json')
     }
     const manifest = await readJson(path => $.fs.read(path), $.plugin.root + '/.claude-plugin/plugin.json')
@@ -778,8 +1056,25 @@ export const register: Register = on => {
     let lastUsage = -Infinity
     let pendingUsage = true
     let refreshingUsage = false
+    let lastCompute = -Infinity
+    let refreshingCompute = false
     let lastQueue = -Infinity
     let queued = 0
+
+    async function refreshCompute(now: number) {
+      if (!COMPUTE_USAGE_SCRIPT || refreshingCompute || now - lastCompute < COMPUTE_INTERVAL) return
+      refreshingCompute = true
+      lastCompute = now
+      try {
+        const result = await $.process.run([COMPUTE_USAGE_SCRIPT], { timeoutMs: COMPUTE_TIMEOUT_MS })
+        const parsed = result.exitCode === 0 ? parseCompute(result.stdout) : null
+        if (parsed) await update($, compute, () => parsed)
+      } catch {
+        // Keep the last good compute snapshot; it will render as stale after 15 min.
+      } finally {
+        refreshingCompute = false
+      }
+    }
 
     async function refreshUsage(now: number) {
       if (!USAGE_SCRIPT || refreshingUsage || (!pendingUsage && now - lastUsage < 30)) return
@@ -854,6 +1149,7 @@ export const register: Register = on => {
         })
         await update($, runs, () => ({ now, workers }))
         void refreshUsage(now)
+        void refreshCompute(now)
         if (newRun && (!(await read($, paneOpen)) || !(await $.ui.panes()).some(pane => pane.id === PANE))) {
           await openPane($)
         }
@@ -888,7 +1184,7 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
-    const [{ workers, now, codex, gemini, claude, versionDrift, queued }, nowMs] = await Promise.all([
+    const [{ workers, now, codex, gemini, claude, versionDrift, queued, compute: computeSnapshot }, nowMs] = await Promise.all([
       readRenderState($), $.clock.now(),
     ])
     const groups = groupWorkers(workers, now)
@@ -915,6 +1211,7 @@ export const register: Register = on => {
       ...codexRows,
       ...codexSpareResetRows(codex, columns),
       ...geminiRows,
+      ...computeFooterRows(computeSnapshot, nowMs, columns),
       ...(queued > 0
         ? [clipRow([{ text: 'Queue'.padEnd(FOOTER_LABEL_WIDTH) }, { text: '⧗' + queued + ' waiting' }], columns)]
         : []),

@@ -5,6 +5,7 @@ import {
   applyLiveness,
   bandCounts,
   claudeUsageFile,
+  computeFooterRows,
   detectDrift,
   isNewerVersion,
   usageFileState,
@@ -14,6 +15,7 @@ import {
   formatElapsed,
   groupWorkers,
   layoutBand,
+  parseCompute,
   parseRun,
   parseUsage,
   percentColor,
@@ -21,7 +23,7 @@ import {
   workerRow,
   workerStatus,
 } from './register'
-import type { RunRecord, Worker } from '../types'
+import type { ComputeUsage, RunRecord, Worker } from '../types'
 
 const RUN: RunRecord = {
   id: '20261121-193012-4242',
@@ -502,6 +504,9 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   let usageCalls = 0
   let geminiUsageCalls = 0
   let geminiInstalled = false
+  let computeCalls = 0
+  let computeInstalled = false
+  let computeStdout = ''
   let geminiStdout = [
     'Gemini usage (live)',
     '  5-hour window: 4% used, resets Wed Dec 02 06:49',
@@ -612,6 +617,11 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
       geminiUsageCalls += 1
       if (!geminiInstalled) throw new Error('ENOENT: no such file')
       return { value: { exitCode: 0, stdout: geminiStdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    } else if (e.argv[0]?.endsWith('/compute-usage.sh')) {
+      computeCalls += 1
+      expect(e.init?.timeoutMs).toBe(60_000)
+      if (!computeInstalled) throw new Error('ENOENT: no such file')
+      return { value: { exitCode: 0, stdout: computeStdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     } else {
       expect(e.argv[0]?.endsWith('/codex-usage.sh')).toBe(true)
       usageCalls += 1
@@ -908,6 +918,33 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   await bandUi.redraw({ ...band.props, bodyColumns: 80 })
   expect(await bandText()).not.toContain('Gemini')
 
+  // Compute usage polls every 300s, renders the Compute footer section, and retains last good value on error.
+  const callsBeforeCompute = computeCalls
+  computeInstalled = true
+  computeStdout = JSON.stringify({
+    fetched_at: now + 300,
+    kaggle: {
+      gpu: { used_h: 0.01, remaining_h: 29.99, total_h: 30, refresh_at: new Date((now + 2 * 86400) * 1000).toISOString() },
+      tpu: { used_h: 0, remaining_h: 20, total_h: 20, refresh_at: new Date((now + 2 * 86400) * 1000).toISOString() },
+      status: 'OK',
+    },
+    colab: { paid_units: 0, rate_per_h: 0.08, active_sessions: 1, eligible_gpus: ['T4'], eligible_tpus: ['V5E1'] },
+    local: { cpus: 10, load1: 2.33, cpu_pct: 23, mem_used_pct: 63, cuda: false, note: 'Apple GPU, no CUDA' },
+  })
+  now += 300
+  tick()
+  expect(await waitForRow(/^Compute/)).toMatch(/^Compute/)
+  expect(computeCalls).toBe(callsBeforeCompute + 1)
+  expect((await paneUi.find({ type: 'Box', text: /^Colab/ }))?.text).toBe('Colab        free · T4 · TPU v5e · 1 session')
+  expect((await paneUi.find({ type: 'Box', text: /^This Mac/ }))?.text).toBe('This Mac     CPU 23% of 10 · RAM 63% · no CUDA')
+
+  // Subsequent poll at +1000s fails, keeps last good value and marks it stale (> 15 min old).
+  computeInstalled = false
+  now += 1000
+  tick()
+  expect(await waitForRow(/^  stale$/)).toBe('  stale')
+  expect((await paneUi.find({ type: 'Box', text: /^Colab/ }))?.text).toBe('Colab        free · T4 · TPU v5e · 1 session')
+
   await paneUi.unmount()
   await bandUi.unmount()
 })
@@ -970,4 +1007,163 @@ test('continuation batches sort directly after their original batch regardless o
   const agedOrig = worker({ name: 'a', batch: 'alpha', started_at: 1000, ended_at: 1050, status: 'failed' })
   const orphanCont = groupWorkers([agedOrig, otherB, contA], 5000)
   expect(orphanCont.map(g => g.batch)).toEqual(['alpha ↪', 'beta'])
+})
+
+test('compute footer rows render OK, THROTTLE, error and stale states', () => {
+  const refill = new Date(2026, 11, 3, 16, 0)
+  const refillIso = refill.toISOString()
+  const nowMs = refill.getTime() - 2 * 86400 * 1000
+  const fetchedAt = Math.floor(nowMs / 1000)
+  const rowText = (rows: ReturnType<typeof computeFooterRows>) =>
+    rows.map(row => row.map(seg => seg.text).join(''))
+
+  const okSnapshot: ComputeUsage = {
+    fetched_at: fetchedAt,
+    kaggle: {
+      gpu: { used_h: 0.01, remaining_h: 29.99, total_h: 30, refresh_at: refillIso },
+      tpu: { used_h: 0, remaining_h: 20, total_h: 20, refresh_at: refillIso },
+      status: 'OK',
+    },
+    colab: { paid_units: 0, rate_per_h: 0.08, active_sessions: 1, eligible_gpus: ['T4'], eligible_tpus: ['V5E1'] },
+    local: { cpus: 10, load1: 2.33, cpu_pct: 23, mem_used_pct: 63, cuda: false, note: 'Apple GPU, no CUDA' },
+  }
+  const okRows = computeFooterRows(okSnapshot, nowMs, 120)
+  expect(rowText(okRows)).toEqual([
+    'Compute      left          refills',
+    'Kaggle GPU   29.99/30 h    Thu 16:00',
+    'Kaggle TPU   20/20 h       Thu 16:00',
+    'Colab        free · T4 · TPU v5e · 1 session',
+    'This Mac     CPU 23% of 10 · RAM 63% · no CUDA',
+  ])
+  expect(okRows.flat().filter(seg => seg.color)).toEqual([])
+
+  // Paid Colab units show "units N" only when paid_units > 0.
+  const paidRows = computeFooterRows({
+    ...okSnapshot,
+    colab: { paid_units: 12.5, active_sessions: 2, eligible_gpus: ['L4'] },
+  }, nowMs, 120)
+  expect(rowText(paidRows).find(line => line.startsWith('Colab'))).toBe('Colab        units 12.5 · L4 · 2 sessions')
+
+  // THROTTLE colors label yellow and high used% red/yellow via percentColor(used/total).
+  const throttleRows = computeFooterRows({
+    ...okSnapshot,
+    kaggle: {
+      gpu: { used_h: 27.5, remaining_h: 2.5, total_h: 30, refresh_at: refillIso },
+      status: 'THROTTLE',
+    },
+  }, nowMs, 120)
+  expect(rowText(throttleRows)[1]).toBe('Kaggle GPU   2.5/30 h      Thu 16:00  THROTTLE')
+  expect(throttleRows[1]!.filter(seg => seg.color).map(s => [s.text.trim(), s.color])).toEqual([
+    ['Kaggle GPU', 'yellow'],
+    ['2.5/30 h', 'red'],
+    ['THROTTLE', 'yellow'],
+  ])
+
+  // Error renders dim "Kaggle ... unavailable" without crashing and keeps Colab + Local.
+  const errRows = computeFooterRows({
+    ...okSnapshot,
+    kaggle: { error: 'not signed in' },
+  }, nowMs, 120)
+  expect(rowText(errRows)).toEqual([
+    'Compute',
+    'Kaggle       unavailable',
+    'Colab        free · T4 · TPU v5e · 1 session',
+    'This Mac     CPU 23% of 10 · RAM 63% · no CUDA',
+  ])
+  expect(errRows[1]!.every(seg => seg.dimColor)).toBe(true)
+
+  // Stale marks the Compute header when older than 15 min (900s), not at exact 900s.
+  expect(computeFooterRows(okSnapshot, (fetchedAt + 900) * 1000, 120)[0]!.some(s => s.text.includes('stale'))).toBe(false)
+  const staleRows = computeFooterRows(okSnapshot, (fetchedAt + 901) * 1000, 120)
+  expect(staleRows[0]!.find(seg => seg.text.includes('stale'))?.color).toBe('yellow')
+  expect(parseCompute('not json')).toBe(null)
+  expect(parseCompute(JSON.stringify(okSnapshot))).toEqual(okSnapshot)
+})
+
+test('compute footer wraps cleanly in narrow panes', () => {
+  const refillIso = new Date(2026, 11, 3, 16, 0).toISOString()
+  const nowMs = Date.parse(refillIso) - 2 * 86400 * 1000
+  const snapshot: ComputeUsage = {
+    fetched_at: Math.floor(nowMs / 1000),
+    kaggle: {
+      gpu: { used_h: 0.01, remaining_h: 29.99, total_h: 30, refresh_at: refillIso },
+      status: 'OK',
+    },
+    colab: { paid_units: 0, active_sessions: 1, eligible_gpus: ['T4'], eligible_tpus: ['V5E1'] },
+    local: { cpus: 10, load1: 2.33, cpu_pct: 23, mem_used_pct: 63, cuda: false, note: 'Apple GPU, no CUDA' },
+  }
+  const lines = computeFooterRows(snapshot, nowMs, 35).map(row => row.map(s => s.text).join(''))
+  for (const line of lines) {
+    expect(Array.from(line).length).toBeLessThanOrEqual(35)
+  }
+  expect(lines).toEqual([
+    'Compute',
+    'Kaggle GPU',
+    '        29.99/30 h',
+    '        refills Thu 16:00',
+    'Colab',
+    '        free · T4 · TPU v5e',
+    '        1 session',
+    'This Mac',
+    '        CPU 23% of 10 · RAM 63%',
+    '        no CUDA',
+  ])
+})
+
+test('the band counts colab and kaggle workers in the gpu bucket separately from codex', () => {
+  const claude = extractClaudeUsage(CLAUDE_USAGE)
+  const codex = parseUsage('5-hour window: 17% used, resets 23:10\nWeekly window: 17% used, resets Tue 14:49\nSTATUS=OK')
+  const text = (row: ReturnType<typeof layoutBand>) => row.map(segment => segment.text).join('')
+
+  // No GPU workers: nothing GPU-related appears in the band.
+  expect(text(layoutBand([worker({})], 5003, claude, codex, 160))).not.toContain('GPU')
+
+  const mixed = [
+    worker({ id: 'c1' }),
+    worker({ id: 'k1', engine: 'kaggle', model: 'T4x2' }),
+    worker({ id: 'l1', engine: 'colab', model: 'V5E1', status: 'done', ended_at: 5001 }),
+  ]
+  expect(bandCounts(mixed, 5003, 'codex')).toEqual({ running: 1, done: 0, failed: 0, killed: 0, lost: 0 })
+  expect(bandCounts(mixed, 5003, 'gpu')).toEqual({ running: 1, done: 1, failed: 0, killed: 0, lost: 0 })
+  expect(text(layoutBand([worker({ id: 'k1', engine: 'kaggle', model: 'T4x2' })], 5003, claude, codex, 160)))
+    .toBe('Claude 5h 23% · wk 41% · ctx 38% │ Codex idle · 5h 17% · wk 17% │ GPU ⠸ 1 running │ /codex-workers')
+})
+
+test('gpu worker records parse without codex fields and display engine and accelerator', () => {
+  const kaggleJson = JSON.stringify({
+    id: '20261201-140000-8888',
+    name: 'train',
+    batch: 'gpu-exp',
+    brief: '/tmp/train.py',
+    workdir: '/tmp',
+    engine: 'kaggle',
+    model: 'T4x2',
+    pid: 8888,
+    status: 'running',
+    exit_code: null,
+    started_at: 4200,
+    ended_at: null,
+    failure: null,
+    out: '/tmp/train.kaggle-out',
+  })
+  const parsed = parseRun(kaggleJson, '20261201-140000-8888')
+  expect(parsed).toEqual({
+    id: '20261201-140000-8888',
+    name: 'train',
+    batch: 'gpu-exp',
+    brief: '/tmp/train.py',
+    engine: 'kaggle',
+    model: 'T4x2',
+    pid: 8888,
+    status: 'running',
+    exit_code: null,
+    started_at: 4200,
+    ended_at: null,
+    out: '/tmp/train.kaggle-out',
+  })
+  const row = workerRow({ record: parsed!, activity: '', lostAt: null, resultLine: '' }, 4260, 120, 8)
+  expect(row).toBe('  ⠋ train     kaggle T4x2  01:00')
+
+  const colab = worker({ name: 'tpu-job', engine: 'colab', model: 'V5E1', status: 'done', exit_code: 0, ended_at: 4230 })
+  expect(workerRow(colab, 4260, 120, 8)).toBe('  ✓ tpu-job   colab V5E1  00:30   exit 0')
 })
