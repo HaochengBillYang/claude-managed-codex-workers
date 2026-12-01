@@ -235,6 +235,36 @@ test('the band adds Gemini after Codex and drops it right after ctx before the h
   expect(colored).toEqual([['Gemini', 'yellow'], ['72%', 'yellow'], ['91%', 'red']])
 })
 
+test('the band counts codex and gemini workers per engine and defaults missing engine to codex', () => {
+  const claude = extractClaudeUsage(CLAUDE_USAGE)
+  const codex = parseUsage('5-hour window: 17% used, resets 23:10\nWeekly window: 17% used, resets Tue 14:49\nSTATUS=OK')
+  const gemini = parseUsage('5-hour window: 16% used, resets 06:49\nWeekly window: 5% used, resets Tue 01:49\nSTATUS=OK')
+  const text = (row: ReturnType<typeof layoutBand>) => row.map(segment => segment.text).join('')
+
+  // 3 gemini running + 0 codex running at now = 5003 (spinner '⠸')
+  const onlyGemini = [
+    worker({ id: 'g1', engine: 'gemini' }),
+    worker({ id: 'g2', engine: 'gemini' }),
+    worker({ id: 'g3', engine: 'gemini' }),
+  ]
+  expect(text(layoutBand(onlyGemini, 5003, claude, codex, 160, null, 0, gemini)))
+    .toBe('Claude 5h 23% · wk 41% · ctx 38% │ Codex idle · 5h 17% · wk 17% │ Gemini ⠸ 3 running · 5h 16% · wk 5% │ /codex-workers')
+  expect(text(layoutBand(onlyGemini, 5003, claude, codex, 35, null, 0, gemini)))
+    .toBe('C 23%/41% │ X idle 17%/17%')
+
+  // Mixed codex (explicit + omitted engine) and gemini workers are counted separately.
+  const mixed = [
+    worker({ id: 'c1' }),
+    worker({ id: 'c2', engine: 'codex', status: 'done', ended_at: 5001 }),
+    worker({ id: 'g1', engine: 'gemini' }),
+    worker({ id: 'g2', engine: 'gemini', status: 'failed', ended_at: 5002 }),
+  ]
+  expect(bandCounts(mixed, 5003, 'codex')).toEqual({ running: 1, done: 1, failed: 0, killed: 0, lost: 0 })
+  expect(bandCounts(mixed, 5003, 'gemini')).toEqual({ running: 1, done: 0, failed: 1, killed: 0, lost: 0 })
+  expect(text(layoutBand(mixed, 5003, claude, codex, 160, null, 0, gemini)))
+    .toBe('Claude 5h 23% · wk 41% · ctx 38% │ Codex ⠸ 1 running · 1 done · 5h 17% · wk 17% │ Gemini ⠸ 1 running · 1 failed · 5h 16% · wk 5% │ /codex-workers')
+})
+
 test('Claude usage extracts the supported windows, context and USD cost', () => {
   const snapshot: SessionUsage = {
     ...CLAUDE_USAGE,
@@ -678,7 +708,7 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   expect(claudeRow.indexOf('%')).toBe(codexRow.indexOf('%'))
   expect(claudeRow.indexOf('%', claudeRow.indexOf('wk'))).toBe(codexRow.lastIndexOf('%'))
   expect((await paneUi.find({ type: 'Box', text: /^ {8}└/ }))?.text).toBe(resetsRow)
-  expect((await paneUi.find({ type: 'Box', text: /^ {8}⧗/ }))?.text).toBe('        ⧗3 queued tasks')
+  expect((await paneUi.find({ type: 'Box', text: /^Queue {3}⧗/ }))?.text).toBe('Queue   ⧗3 waiting')
   expect(toasts).toEqual(['Codex: redeem before expiry (↺2 banked)'])
   expect(queueReads).toBe(1)
   expect((await paneUi.find({ type: 'Text', text: /^└ Codex spare reset ×2/ }))?.props.color).toBe('yellow')
@@ -726,7 +756,7 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   expect(tailReads.length).toBe(1)
   expect(usageCalls).toBe(2)
   expect(queueReads).toBe(1)
-  expect((await paneUi.find({ type: 'Box', text: /^ {8}⧗/ }))?.text).toBe('        ⧗3 queued tasks')
+  expect((await paneUi.find({ type: 'Box', text: /^Queue {3}⧗/ }))?.text).toBe('Queue   ⧗3 waiting')
   await bandUi.redraw()
   expect(await bandText()).toMatch(/Codex 1 done/)
   expect(claudeUsageCalls).toBe(1)
@@ -737,7 +767,7 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   tick()
   expect(await waitForRow(/^42%$/)).toBe('42%')
   expect(queueReads).toBe(2)
-  expect(await paneUi.find({ type: 'Box', text: /^ {8}⧗/ })).toBe(undefined)
+  expect(await paneUi.find({ type: 'Box', text: /^Queue/ })).toBe(undefined)
   const placeholder = (label: string) => label + ' '.repeat(16) + '—' + ' '.repeat(19)
   expect((await paneUi.find({ type: 'Box', text: /^Claude {2}5h/ }))?.text)
     .toBe('Claude  ' + placeholder('5h') + '   ' + placeholder('wk') + '   ctx 42%')
@@ -805,7 +835,7 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   expect(toasts).toEqual([firstAdvice, firstAdvice, reset, changedAdvice])
   await advance('STATUS=BLOCKED', /^BLOCKED$/)
   expect(await paneUi.find({ type: 'Box', text: /^ {8}└/ })).toBe(undefined)
-  expect((await paneUi.find({ type: 'Box', text: /^ {8}⧗/ }))?.text).toBe('        ⧗3 queued tasks')
+  expect((await paneUi.find({ type: 'Box', text: /^Queue {3}⧗/ }))?.text).toBe('Queue   ⧗3 waiting')
   await advance('STATUS=THROTTLE', /^THROTTLE$/)
   expect(toasts).toEqual([firstAdvice, firstAdvice, reset, changedAdvice, reset])
 
@@ -827,8 +857,9 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   expect(await paneUi.find({ type: 'Box', text: /^Gemini/ })).toBe(undefined)
   expect(await bandText()).not.toContain('Gemini')
 
-  // When gemini-usage.sh is installed, the footer aligns 3 rows and the band adds Gemini.
+  // When gemini-usage.sh is installed, the footer aligns 3 rows and the band adds Gemini, with Queue after Gemini.
   geminiInstalled = true
+  queueExists = true
   now += 30
   tick()
   const geminiRow = await waitForRow(/^Gemini/)
@@ -848,14 +879,17 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   }
   const footerBoxes = (await paneUi.findAll({
     type: 'Box',
-    text: /^(?: {8}5-hour window|Claude {2}|Codex {3}| {8}└|Gemini {2})/,
+    text: /^(?: {8}5-hour window|Claude {2}|Codex {3}| {8}└|Gemini {2}|Queue {3})/,
   })).map(row => row.text)
   const codexIdx = footerBoxes.findIndex(text => text.startsWith('Codex   '))
   const spareIdx = footerBoxes.findIndex(text => text.startsWith('        └ Codex spare reset'))
   const geminiIdx = footerBoxes.findIndex(text => text.startsWith('Gemini  '))
+  const queueIdx = footerBoxes.findIndex(text => text.startsWith('Queue   '))
   expect(codexIdx).toBeGreaterThan(0)
   expect(spareIdx).toBe(codexIdx + 1)
   expect(geminiIdx).toBe(spareIdx + 1)
+  expect(queueIdx).toBe(geminiIdx + 1)
+  expect(footerBoxes[queueIdx]).toBe('Queue   ⧗3 waiting')
   for (const line of footerBoxes) {
     expect(line).not.toMatch(/\bresets\b/)
   }
@@ -876,4 +910,64 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
 
   await paneUi.unmount()
   await bandUi.unmount()
+})
+
+test('continuation rows prefix ↪, align columns and show handoff activity', () => {
+  const original = worker({
+    name: 'impl',
+    status: 'failed',
+    exit_code: 1,
+    started_at: 4200,
+    ended_at: 4260,
+    failure: 'rate_limit',
+    handed_off_to: 'gemini-cont-1',
+  })
+  original.resultLine = 'Rate limit reached'
+  const cont = worker({
+    name: 'impl',
+    batch: 'rate-limiter smoke ↪',
+    engine: 'gemini',
+    model: 'gemini-4-hydrogen-low',
+    brief: '/fixtures/impl.cont.md',
+    started_at: 4270,
+  })
+  cont.activity = 'tool read_file'
+
+  const origRow = workerRow(original, 4300, 120, 8)
+  const contRow = workerRow(cont, 4300, 120, 8)
+  expect(origRow).toBe('  ✗ impl      low · ws  01:00   → continued (gemini-cont-1)')
+  expect(contRow).toBe('  ⠋ ↪ impl    low · hyd-low · ws  00:30   tool read_file')
+  expect(origRow.indexOf('low')).toBe(contRow.indexOf('low'))
+
+  // Clipping respects nameWidth even with the ↪ prefix.
+  const longCont = worker({ name: 'very-long-worker-name', brief: '/fixtures/a.cont.md' })
+  expect(workerRow(longCont, 4210, 120, 8)).toMatch(/^  ⠋ ↪ very-…  low · ws/)
+
+  // Non-rate_limit or missing handed_off_to still shows resultLine / exit code.
+  const plainFail = worker({ status: 'failed', exit_code: 2, failure: 'error', handed_off_to: 'x' })
+  plainFail.resultLine = 'Boom'
+  expect(workerRow(plainFail, 4210, 120, 8)).toMatch(/Boom$/)
+  const noTarget = worker({ status: 'failed', exit_code: 2, failure: 'rate_limit' })
+  expect(workerRow(noTarget, 4210, 120, 8)).toMatch(/exit 2$/)
+
+  // parseRun preserves brief, failure and handed_off_to when present.
+  const parsed = parseRun(JSON.stringify({
+    ...RUN, brief: '/fixtures/impl.cont.md', failure: 'rate_limit', handed_off_to: 'g-1',
+  }), RUN.id)
+  expect(parsed).toEqual({
+    ...RUN, brief: '/fixtures/impl.cont.md', failure: 'rate_limit', handed_off_to: 'g-1',
+  })
+})
+
+test('continuation batches sort directly after their original batch regardless of start time', () => {
+  const origA = worker({ name: 'a', batch: 'alpha', started_at: 4000, ended_at: 4050, status: 'failed' })
+  const otherB = worker({ name: 'b', batch: 'beta', started_at: 4500, ended_at: 4520, status: 'done' })
+  const contA = worker({ name: 'a', batch: 'alpha ↪', brief: '/fixtures/a.cont.md', started_at: 4800 })
+  const groups = groupWorkers([origA, otherB, contA], 5000)
+  expect(groups.map(g => g.batch)).toEqual(['beta', 'alpha', 'alpha ↪'])
+
+  // If the original batch is absent (e.g. aged out), the ↪ batch stays in its normal position.
+  const agedOrig = worker({ name: 'a', batch: 'alpha', started_at: 1000, ended_at: 1050, status: 'failed' })
+  const orphanCont = groupWorkers([agedOrig, otherB, contA], 5000)
+  expect(orphanCont.map(g => g.batch)).toEqual(['alpha ↪', 'beta'])
 })

@@ -59,9 +59,14 @@ printf '%s\n' "${CODEX_BATCH:-}" "${GEMINI_MODEL:-}" "$@" > "$4.gemini.args.tmp"
   mv -- "$4.gemini.args.tmp" "$4.gemini.args"
 sleep 3
 EOF
-chmod +x "$TEMP/usage stub" "$TEMP/run stub" "$TEMP/gemini usage stub" "$TEMP/gemini run stub" || exit 1
+cat > "$TEMP/handoff brief stub" <<'EOF'
+#!/bin/bash
+printf '# Continuation from %s\n' "$1"
+EOF
+chmod +x "$TEMP/usage stub" "$TEMP/run stub" "$TEMP/gemini usage stub" "$TEMP/gemini run stub" "$TEMP/handoff brief stub" || exit 1
 export CODEX_USAGE_CMD="$TEMP/usage stub" CODEX_RUN_CMD="$TEMP/run stub"
 export GEMINI_USAGE_CMD="$TEMP/gemini usage stub" GEMINI_RUN_CMD="$TEMP/gemini run stub"
+export HANDOFF_BRIEF_CMD="$TEMP/handoff brief stub"
 unset CODEX_MODEL GEMINI_MODEL CODEX_BATCH USAGE_GATE
 
 fixture() {
@@ -78,6 +83,9 @@ enqueue() {
 edit_record() {
   local record=$CODEX_QUEUE_DIR/$1.json
   jq "$2" "$record" > "$record.tmp" && mv -- "$record.tmp" "$record"
+}
+queued_launch() { # a launched queue entry for brief <name>.md, as if this queue had started it
+  local q; q=$(enqueue low "$1" --force) && edit_record "$q" '.status = "launched" | .launched_at = 100'
 }
 wait_for_file() {
   local attempt
@@ -396,6 +404,136 @@ jq -n --arg b "$WORK/g1.md" --argjson s "$launched_at" \
   > "$CODEX_RUNS_DIR/gr1.json"
 check 'failed lists failed Gemini runs by brief path' \
   equal "$("$QUEUE" failed --json | jq -r '.[] | "\(.id) \(.failure)"')" "$g1 rate_limit"
+
+echo '== Handoff on limit'
+fixture handoff-codex-to-gemini
+orig_q=$(enqueue high task-one --priority 5 --batch 'my batch' --model gpt-6.2-sol) || exit 1
+edit_record "$orig_q" '.status = "launched" | .launched_at = 100' || exit 1
+jq -n --arg b "$WORK/task-one.md" --arg w "$WORK/work dir" \
+  '{id:"run-c1", brief:$b, workdir:$w, sandbox:"workspace-write", effort:"high", batch:"my batch", status:"failed", exit_code:1, failure:"rate_limit", started_at:100, ended_at:(now|floor)}' \
+  > "$CODEX_RUNS_DIR/run-c1.json"
+export QUEUE_TEST_STATUS=BLOCKED GEMINI_TEST_STATUS=OK
+output=$("$QUEUE" handoff) || exit 1
+cont_id=$(printf '%s\n' "$output" | sed -n '1p')
+check 'codex rate_limit (absent engine) hands off to gemini when Gemini is OK' \
+  equal "$output" "$(printf '%s\n' "$cont_id" 'HANDOFF=1 CLAUDE_CANDIDATES= UNQUEUED_LIMIT_FAILURES=')"
+check 'continuation brief is written by HANDOFF_BRIEF_CMD' \
+  equal "$(cat "$WORK/task-one.cont.md")" "# Continuation from $CODEX_RUNS_DIR/run-c1.json"
+check 'continuation queue entry preserves fields, sets batch suffix, continues, and engine gemini' jq -e \
+  --arg id "$cont_id" --arg brief "$WORK/task-one.cont.md" --arg w "$WORK/work dir" \
+  '.id == $id and .brief == $brief and .workdir == $w and .sandbox == "workspace-write" and
+   .effort == "high" and .priority == 5 and .batch == "my batch ↪" and .continues == "run-c1" and
+   .engine == "gemini" and .model == null and .status == "queued"' \
+  "$CODEX_QUEUE_DIR/$cont_id.json"
+check 'original run record is marked with handed_off_to' jq -e \
+  --arg id "$cont_id" '.handed_off_to == $id' "$CODEX_RUNS_DIR/run-c1.json"
+check 'a second handoff creates nothing for an already handed-off record' \
+  equal "$("$QUEUE" handoff)" 'HANDOFF=0 CLAUDE_CANDIDATES= UNQUEUED_LIMIT_FAILURES='
+
+fixture handoff-blocked
+queued_launch task-two >/dev/null || exit 1
+jq -n --arg b "$WORK/task-two.md" --arg w "$WORK/work dir" \
+  '{id:"run-c2", brief:$b, workdir:$w, sandbox:"read-only", effort:"high", batch:"b2", engine:"codex", priority:3, status:"failed", exit_code:1, failure:"rate_limit", started_at:100, ended_at:(now|floor)}' \
+  > "$CODEX_RUNS_DIR/run-c2.json"
+export QUEUE_TEST_STATUS=OK GEMINI_TEST_STATUS=BLOCKED
+output=$("$QUEUE" handoff) || exit 1
+c2_id=$(printf '%s\n' "$output" | sed -n '1p')
+check 'codex rate_limit queues for codex without CLAUDE_CANDIDATES when Gemini is BLOCKED and Codex is OK' \
+  equal "$output" "$(printf '%s\n' "$c2_id" 'HANDOFF=1 CLAUDE_CANDIDATES= UNQUEUED_LIMIT_FAILURES=')"
+check 'continuation entry has engine codex when Gemini is BLOCKED' jq -e \
+  '.engine == "codex" and .continues == "run-c2"' "$CODEX_QUEUE_DIR/$c2_id.json"
+
+queued_launch task-three >/dev/null || exit 1
+jq -n --arg b "$WORK/task-three.md" --arg w "$WORK/work dir" \
+  '{id:"run-c3", brief:$b, workdir:$w, sandbox:"workspace-write", effort:"high", batch:"b3", engine:"codex", status:"failed", exit_code:1, failure:"rate_limit", started_at:100, ended_at:(now|floor)}' \
+  > "$CODEX_RUNS_DIR/run-c3.json"
+export QUEUE_TEST_STATUS=BLOCKED GEMINI_TEST_STATUS=BLOCKED
+output=$("$QUEUE" handoff) || exit 1
+c3_id=$(printf '%s\n' "$output" | sed -n '1p')
+check 'codex rate_limit appears in CLAUDE_CANDIDATES when both engines are BLOCKED' \
+  equal "$output" "$(printf '%s\n' "$c3_id" "HANDOFF=1 CLAUDE_CANDIDATES=$c3_id UNQUEUED_LIMIT_FAILURES=")"
+check 'both-blocked continuation is still queued for codex' jq -e \
+  '.engine == "codex" and .status == "queued"' "$CODEX_QUEUE_DIR/$c3_id.json"
+
+fixture handoff-gemini-to-codex
+queued_launch gem >/dev/null || exit 1
+jq -n --arg b "$WORK/gem.md" --arg w "$WORK/work dir" \
+  '{id:"run-g1", brief:$b, workdir:$w, sandbox:"workspace-write", effort:"medium", batch:"gb", engine:"gemini", status:"failed", exit_code:1, failure:"rate_limit", started_at:100, ended_at:(now|floor)}' \
+  > "$CODEX_RUNS_DIR/run-g1.json"
+export QUEUE_TEST_STATUS=OK GEMINI_TEST_STATUS=BLOCKED
+output=$("$QUEUE" handoff) || exit 1
+g_cont_id=$(printf '%s\n' "$output" | sed -n '1p')
+check 'gemini rate_limit hands off to codex when Codex is OK' \
+  equal "$output" "$(printf '%s\n' "$g_cont_id" 'HANDOFF=1 CLAUDE_CANDIDATES= UNQUEUED_LIMIT_FAILURES=')"
+check 'gemini continuation has engine codex' jq -e \
+  '.engine == "codex" and .continues == "run-g1"' "$CODEX_QUEUE_DIR/$g_cont_id.json"
+
+fixture handoff-no-chain-and-ignored
+jq -n --arg b "$WORK/already.cont.md" --arg w "$WORK/work dir" \
+  '{id:"run-cont", brief:$b, workdir:$w, sandbox:"workspace-write", effort:"low", batch:"b ↪", engine:"gemini", status:"failed", exit_code:1, failure:"rate_limit", started_at:100, ended_at:(now|floor)}' \
+  > "$CODEX_RUNS_DIR/run-cont.json"
+jq -n --arg b "$WORK/stalled.md" --arg w "$WORK/work dir" \
+  '{id:"run-s", brief:$b, workdir:$w, sandbox:"workspace-write", effort:"low", batch:"b", status:"failed", exit_code:1, failure:"stalled", started_at:100, ended_at:(now|floor)}' \
+  > "$CODEX_RUNS_DIR/run-s.json"
+jq -n --arg b "$WORK/err.md" --arg w "$WORK/work dir" \
+  '{id:"run-e", brief:$b, workdir:$w, sandbox:"workspace-write", effort:"low", batch:"b", status:"failed", exit_code:1, failure:"error", started_at:100, ended_at:(now|floor)}' \
+  > "$CODEX_RUNS_DIR/run-e.json"
+jq -n --arg b "$WORK/denied.md" --arg w "$WORK/work dir" \
+  '{id:"run-d", brief:$b, workdir:$w, sandbox:"workspace-write", effort:"low", batch:"b", status:"failed", exit_code:1, failure:"denied", started_at:100, ended_at:(now|floor)}' \
+  > "$CODEX_RUNS_DIR/run-d.json"
+export QUEUE_TEST_STATUS=OK GEMINI_TEST_STATUS=OK
+check 'handoff skips .cont.md records and non-rate_limit failures (stalled, error, denied)' \
+  equal "$("$QUEUE" handoff)" 'HANDOFF=0 CLAUDE_CANDIDATES= UNQUEUED_LIMIT_FAILURES='
+check '.cont.md record is not marked handed_off_to' jq -e 'has("handed_off_to") | not' "$CODEX_RUNS_DIR/run-cont.json"
+
+fixture handoff-dry-run
+queued_launch dry >/dev/null || exit 1
+jq -n --arg b "$WORK/dry.md" --arg w "$WORK/work dir" \
+  '{id:"run-dry", brief:$b, workdir:$w, sandbox:"workspace-write", effort:"low", batch:"b", status:"failed", exit_code:1, failure:"rate_limit", started_at:100, ended_at:(now|floor)}' \
+  > "$CODEX_RUNS_DIR/run-dry.json"
+cp -R -- "$WORK" "$TEMP/handoff-before" || exit 1
+export QUEUE_TEST_STATUS=BLOCKED GEMINI_TEST_STATUS=OK
+check 'handoff --dry-run previews without creating or marking' \
+  equal "$("$QUEUE" handoff --dry-run)" "$(printf '%s\n' 'Would handoff run-dry -> gemini' 'HANDOFF=0 CLAUDE_CANDIDATES= UNQUEUED_LIMIT_FAILURES=')"
+check 'handoff --dry-run leaves workspace untouched' diff -r "$TEMP/handoff-before" "$WORK"
+
+fixture handoff-drain
+queued_launch drain-task >/dev/null || exit 1
+jq -n --arg b "$WORK/drain-task.md" --arg w "$WORK/work dir" \
+  '{id:"run-drain", brief:$b, workdir:$w, sandbox:"workspace-write", effort:"medium", batch:"db", engine:"codex", status:"failed", exit_code:1, failure:"rate_limit", started_at:100, ended_at:(now|floor)}' \
+  > "$CODEX_RUNS_DIR/run-drain.json"
+export QUEUE_TEST_STATUS=BLOCKED GEMINI_TEST_STATUS=OK
+output=$("$QUEUE" drain) || exit 1
+d_cont_id=$(printf '%s\n' "$output" | sed -n '1p')
+check 'drain creates and launches the continuation' \
+  equal "$output" "$(printf '%s\n' "$d_cont_id" 'DRAINED=1 QUEUED=0 STATUS=BLOCKED GEMINI=OK')"
+check 'drain-created continuation launches on gemini runner' wait_for_file "$WORK/drain-task.cont.md.gemini.args"
+check 'drain marks original run record with handed_off_to' jq -e \
+  --arg id "$d_cont_id" '.handed_off_to == $id' "$CODEX_RUNS_DIR/run-drain.json"
+
+echo '== Handoff safety (PM review)'
+fixture handoff-safety
+export QUEUE_TEST_STATUS=BLOCKED GEMINI_TEST_STATUS=OK
+touch "$WORK/direct.md" "$WORK/old.md" "$WORK/off.md"
+# A direct launch (no queue entry) by another session: reported, never continued.
+jq -n --arg b "$WORK/direct.md" --arg w "$WORK/work dir" \
+  '{id:"run-direct", brief:$b, workdir:$w, batch:"other session", status:"failed", exit_code:1, failure:"rate_limit", started_at:100, ended_at:(now|floor)}' \
+  > "$CODEX_RUNS_DIR/run-direct.json"
+# A queued run that failed long ago: ignored.
+queued_launch old >/dev/null || exit 1
+jq -n --arg b "$WORK/old.md" --arg w "$WORK/work dir" \
+  '{id:"run-old", brief:$b, workdir:$w, batch:"old", status:"failed", exit_code:1, failure:"rate_limit", started_at:100, ended_at:((now|floor) - 86400)}' \
+  > "$CODEX_RUNS_DIR/run-old.json"
+check 'a direct (non-queue) limit failure is only reported, and an old one is ignored' \
+  equal "$("$QUEUE" handoff)" 'HANDOFF=0 CLAUDE_CANDIDATES= UNQUEUED_LIMIT_FAILURES=run-direct'
+check 'the direct failure is not marked handed off' jq -e '.handed_off_to == null' "$CODEX_RUNS_DIR/run-direct.json"
+queued_launch off >/dev/null || exit 1
+jq -n --arg b "$WORK/off.md" --arg w "$WORK/work dir" \
+  '{id:"run-off", brief:$b, workdir:$w, batch:"off", status:"failed", exit_code:1, failure:"rate_limit", started_at:100, ended_at:(now|floor)}' \
+  > "$CODEX_RUNS_DIR/run-off.json"
+CODEX_HANDOFF=0 "$QUEUE" drain >/dev/null || exit 1
+check 'CODEX_HANDOFF=0 makes drain create no continuation' jq -e '.handed_off_to == null' "$CODEX_RUNS_DIR/run-off.json"
+check 'CODEX_HANDOFF=0 writes no continuation brief' test ! -e "$WORK/off.cont.md"
 
 echo "== $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

@@ -18,6 +18,9 @@ export type RunRecord = {
   ended_at: number | null
   events: string
   result: string
+  brief?: string
+  failure?: string
+  handed_off_to?: string
 }
 
 export type Worker = {

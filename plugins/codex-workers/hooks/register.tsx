@@ -129,7 +129,7 @@ export function parseRun(text: string, id: string): RunRecord | undefined {
   const run = json(text)
   if (!run || run.id !== id) return undefined
   const { name, batch, engine, effort, model, sandbox, pid, status, started_at, ended_at,
-    exit_code, events, result } = run
+    exit_code, events, result, brief, failure, handed_off_to } = run
   if (typeof name !== 'string' || typeof batch !== 'string'
     || (effort !== 'low' && effort !== 'medium' && effort !== 'high')
     || (sandbox !== 'read-only' && sandbox !== 'workspace-write')
@@ -146,6 +146,9 @@ export function parseRun(text: string, id: string): RunRecord | undefined {
     // Older records have no model; keep them and simply omit it.
     ...(typeof model === 'string' && model ? { model } : {}),
     sandbox, pid, status, started_at, ended_at, exit_code, events, result,
+    ...(typeof brief === 'string' && brief ? { brief } : {}),
+    ...(typeof failure === 'string' && failure ? { failure } : {}),
+    ...(typeof handed_off_to === 'string' && handed_off_to ? { handed_off_to } : {}),
   }
 }
 
@@ -261,9 +264,26 @@ export function groupWorkers(workers: Worker[], now: number): { batch: string; w
     }
     groups.set(batch, members)
   }
-  return [...groups].flatMap(([batch, members]) => members.length
+  const raw = [...groups].flatMap(([batch, members]) => members.length
     ? [{ batch, workers: members.reverse() }]
     : [])
+  const present = new Set(raw.map(group => group.batch))
+  const continuations = new Map<string, (typeof raw)[number]>()
+  for (const group of raw) {
+    if (group.batch.endsWith(' ↪')) {
+      const base = group.batch.slice(0, -' ↪'.length)
+      if (present.has(base)) continuations.set(base, group)
+    }
+  }
+  const attached = new Set(continuations.values())
+  const ordered: typeof raw = []
+  for (const group of raw) {
+    if (attached.has(group)) continue
+    ordered.push(group)
+    const cont = continuations.get(group.batch)
+    if (cont) ordered.push(cont)
+  }
+  return ordered
 }
 
 function countStatuses(workers: Worker[]) {
@@ -284,8 +304,14 @@ function countStatuses(workers: Worker[]) {
   return { running, done, failed, killed, lost }
 }
 
-export function bandCounts(workers: Worker[], now: number) {
-  return countStatuses(workers.filter(worker => isCurrent(worker, endedAt => now - endedAt < BAND_WINDOW)))
+function workerEngine(worker: Worker): 'codex' | 'gemini' {
+  return worker.record.engine === 'gemini' ? 'gemini' : 'codex'
+}
+
+export function bandCounts(workers: Worker[], now: number, engine?: 'codex' | 'gemini') {
+  return countStatuses(workers.filter(worker =>
+    (engine === undefined || workerEngine(worker) === engine)
+    && isCurrent(worker, endedAt => now - endedAt < BAND_WINDOW)))
 }
 
 function usageWindow(match: RegExpMatchArray | null): UsageWindow | null {
@@ -409,6 +435,10 @@ function glyph(status: ReturnType<typeof workerStatus>, now: number): string {
   return { done: '✓', failed: '✗', killed: '⊘', lost: '?' }[status]
 }
 
+function displayName(record: RunRecord): string {
+  return (record.brief?.endsWith('.cont.md') ? '↪ ' : '') + record.name
+}
+
 export function workerRow(worker: Worker, now: number, columns: number, nameWidth: number): string {
   const { record } = worker
   const status = workerStatus(worker)
@@ -416,8 +446,10 @@ export function workerRow(worker: Worker, now: number, columns: number, nameWidt
   const sandbox = record.sandbox === 'workspace-write' ? 'ws' : 'ro'
   const activity = status === 'running' ? worker.activity
     : status === 'lost' ? 'pid ' + record.pid + ' gone'
-    : worker.resultLine || (record.exit_code === null ? 'exit unknown' : 'exit ' + record.exit_code)
-  const name = clip(record.name, nameWidth)
+    : record.failure === 'rate_limit' && record.handed_off_to
+      ? `→ continued (${record.handed_off_to})`
+      : worker.resultLine || (record.exit_code === null ? 'exit unknown' : 'exit ' + record.exit_code)
+  const name = clip(displayName(record), nameWidth)
   const padding = ' '.repeat(nameWidth - Array.from(name).length + 2)
   const effort = record.model ? record.effort + ' · ' + shortModel(record.model) : record.effort
   const details = effort + ' · ' + sandbox + '  ' + elapsed
@@ -473,14 +505,18 @@ function clipRow(segments: Segment[], columns: number): Segment[] {
   return result
 }
 
+function summarizeCounts(counts: ReturnType<typeof bandCounts>, now: number): string {
+  const labels = Object.entries(counts).filter(([, count]) => count > 0)
+  const totals = labels.map(([status, count]) => count + ' ' + status).join(' · ')
+  return totals ? (counts.running ? glyph('running', now) + ' ' : '') + totals : ''
+}
+
 export function layoutBand(
   workers: Worker[], now: number, claude: ClaudeUsage, codex: CodexUsage, columns: number,
   versionDrift: VersionDrift | null = null, queued = 0, gemini: CodexUsage | null = null,
 ): Segment[] {
-  const counts = bandCounts(workers, now)
-  const labels = Object.entries(counts).filter(([, count]) => count > 0)
-  const totals = labels.map(([status, count]) => count + ' ' + status).join(' · ')
-  const workerSummary = (counts.running ? glyph('running', now) + ' ' : '') + (totals || 'idle')
+  const codexSummary = summarizeCounts(bandCounts(workers, now, 'codex'), now) || 'idle'
+  const geminiSummary = summarizeCounts(bandCounts(workers, now, 'gemini'), now)
   const context = [{ text: ' ctx ' }, percentage(claude.contextPercent)]
   const claudeFiveHour = percentage(claude.fiveHour?.percent ?? null)
   const claudeWeekly = percentage(claude.weekly?.percent ?? null)
@@ -495,13 +531,13 @@ export function layoutBand(
   const claudeHead = [{ text: 'Claude' }, ...(hasClaudeWindows ? claudeWindows : context)]
   const resets = bankedResets(codex)
   const codexTail = [
-    { text: ' │ ' }, { text: 'Codex', color }, { text: ' ' + workerSummary + ' · 5h ' },
+    { text: ' │ ' }, { text: 'Codex', color }, { text: ' ' + codexSummary + ' · 5h ' },
     codexFiveHour, { text: ' · wk ' }, codexWeekly,
     ...(resets.length ? [{ text: ' · ' }, ...resets] : []),
   ]
   const geminiTail: Segment[] = gemini ? [
     { text: ' │ ' }, { text: 'Gemini', color: statusColor(gemini.status) },
-    { text: ' 5h ' }, percentage(gemini.fiveHour?.percent ?? null),
+    { text: (geminiSummary ? ' ' + geminiSummary + ' ·' : '') + ' 5h ' }, percentage(gemini.fiveHour?.percent ?? null),
     { text: ' · wk ' }, percentage(gemini.weekly?.percent ?? null),
   ] : []
   const hint = { text: ' │ /codex-workers' }
@@ -534,7 +570,7 @@ export function layoutBand(
     ...(hasClaudeWindows ? [
       { text: 'C ' }, claudeFiveHour, { text: '/' }, claudeWeekly,
     ] : [{ text: 'C' }, ...context]),
-    { text: ' │ ' }, { text: 'X', color }, { text: ' ' + workerSummary + ' ' },
+    { text: ' │ ' }, { text: 'X', color }, { text: ' ' + codexSummary + ' ' },
     codexFiveHour, { text: '/' }, codexWeekly,
   ]
   const compactNotice: Segment[] = versionDrift ? [{ text: ' │ ⟳ reload', color: 'yellow' }] : []
@@ -858,7 +894,7 @@ export const register: Register = on => {
     const groups = groupWorkers(workers, now)
     const columns = e.props.bodyColumns
     const longestName = Math.max(1, ...groups.flatMap(group =>
-      group.workers.map(worker => Array.from(worker.record.name).length)))
+      group.workers.map(worker => Array.from(displayName(worker.record)).length)))
     const nameWidth = Math.max(1, Math.min(14, longestName, columns - 25))
     const claudeWindows = ([['5h', claude.fiveHour], ['wk', claude.weekly]] as const).map(([label, window]) => ({
       label, percent: window?.percent ?? null, reset: formatClaudeReset(window?.resetsAt ?? null, nowMs),
@@ -879,11 +915,10 @@ export const register: Register = on => {
       ...codexRows,
       ...codexSpareResetRows(codex, columns),
       ...geminiRows,
+      ...(queued > 0
+        ? [clipRow([{ text: 'Queue'.padEnd(FOOTER_LABEL_WIDTH) }, { text: '⧗' + queued + ' waiting' }], columns)]
+        : []),
     ]
-    if (queued > 0) {
-      const text = '⧗' + queued + (queued === 1 ? ' queued task' : ' queued tasks')
-      footer.push(clipRow([FOOTER_INDENT, { text }], columns))
-    }
     return (
       <Box flexDirection="column">
         {versionDrift && (

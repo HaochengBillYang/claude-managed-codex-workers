@@ -203,3 +203,37 @@ A second worker engine next to Codex: Google's Antigravity CLI `agy` (Gemini 4 H
 ### Routing (queue)
 - Queue entries get an optional `"engine": "codex" | "gemini" | "auto"` (`add --engine`, default `codex`).
 - `drain` evaluates both budgets. An entry runs on its engine if that engine's budget allows it. An `auto` entry runs on Codex when Codex allows it, else on Gemini when Gemini allows it. Each engine has its own running-slot count (default max 4 each).
+
+## Handoff on limit (2026-12-01)
+
+Owner: "worker会在用超了的时候直接死掉 浪费之前的token … handoff给Claude或者gemini worker（gemini优先）… 同理Gemini也是". Approved design: **reactive continuation**. A running session cannot be moved between engines, but everything a worker already wrote stays in its workdir. When a worker stops because its engine hit the usage limit, a **continuation worker** on another engine picks up from the current workdir state.
+
+### Trigger
+- A run record finishes with `failure == "rate_limit"` (Codex or Gemini). Stalls, denials and plain errors don't trigger it; they keep their current handling (watchdog, retry, review).
+- New work already stops starting near the limit (SQUEEZE from 90%). Running workers aren't stopped early: a worker at 95% often still finishes.
+
+### Continuation brief (`skills/codex/scripts/handoff-brief.sh <run-record>`)
+Prints a brief to stdout, built only from local files:
+1. A header: `# Continuation` saying that the previous worker (engine, model) stopped at its usage limit after N minutes, and that the task must continue from the CURRENT state of the workdir without redoing finished parts.
+2. The original brief, verbatim, under `# Original task`.
+3. `# Progress so far`, compiled from the events file:
+   - Codex: the last 8 `agent_message` texts (first 300 chars each) and the last 15 `command_execution` commands.
+   - Gemini: the last 8 `agent_response` texts (concatenated `text_delta`s per step) and the last 15 tool steps (`tool_name` plus a short form of the parameters).
+4. `# Workdir state`: if the workdir is a git repo, `git status --short` and `git diff --stat` (capped at 60 lines). Otherwise a listing of files modified after `started_at` (capped).
+5. A closing instruction: verify what exists, finish the remaining acceptance criteria, report as the original brief asks, and say which parts were inherited.
+
+### Who takes over (`codex-queue.sh handoff [--dry-run]`)
+- It scans run records with `failure == "rate_limit"` that aren't yet handed off (marker: the queue entry or record gains `handed_off_to`).
+- Each one gets a NEW queue entry: brief = `<orig>.cont.md` (the continuation brief), same workdir, sandbox and effort, batch `<batch> ↪`, priority unchanged, `continues` = original run id.
+- Engine choice: from Codex, prefer `gemini` if Gemini's budget allows, else stay queued for Codex (it runs after the reset). From Gemini, prefer `codex` if allowed, else wait. The engine is set explicitly on the entry (not auto).
+- **Claude fallback** (not automatic, since only a Claude session can spawn subagents): `handoff` prints `CLAUDE_CANDIDATES=<ids>` for continuations that neither engine can take now. Claude may run them as subagents under `claude-fallback-budget.sh` (10-point pool) when the work is wanted sooner.
+- `drain` calls `handoff` first, so continuations are created and started by the normal budget-gated drain. `HANDOFF_BRIEF_CMD` (default sibling handoff-brief.sh) is overridable for tests.
+- Each original run is handed off at most once. A continuation that fails on its limit again is not chained further; it stays for review.
+
+### Pane
+Continuation rows show `↪` before the name, and their batch is the original batch with ` ↪`, so they sit visually next to the original.
+
+### Tests (stubs only)
+Brief building for Codex and Gemini events, in git and non-git workdirs, with caps. Engine choice matrix (Codex → Gemini OK / Gemini BLOCKED; Gemini → Codex OK / BLOCKED). The once-only marker. No chaining. Drain creates and launches the continuation. Non-limit failures aren't handed off. Live (after landing): a stub limit-failure record with real workdir edits → the continuation brief contains the diff and the last messages.
+
+Note (PM review): when several workers share one workdir, the "Workdir state" section also shows the other workers' changes. The continuation is told to verify what exists before continuing.

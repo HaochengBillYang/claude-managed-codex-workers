@@ -80,6 +80,7 @@ check "installer tests" bash tests/test_install.sh
 check "Claude budget tests" bash tests/test_claude_budget.sh
 check "Gemini run wrapper tests" bash tests/test_gemini_run.sh
 check "Gemini usage tests" bash tests/test_gemini_usage.sh
+check "handoff brief tests" bash tests/test_handoff_brief.sh
 check "claude plugin validate ." claude plugin validate .
 check "claude plugin test plugins/codex-workers" claude plugin test plugins/codex-workers
 

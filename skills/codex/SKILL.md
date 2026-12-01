@@ -117,6 +117,16 @@ Always launch with the Bash tool's `run_in_background: true` (one Bash call per 
   - `rate_limit`: `codex-queue.sh requeue <id>` (it runs again after the reset), **or**, if the task is wanted sooner, hand the same brief to a Claude subagent (Agent tool, `model: "sonnet"` for routine work) in the same workdir. Gate it with `claude-fallback-budget.sh reserve <label>` / `settle <label>`: a **separate 10-point pool** of the Claude 5h and weekly limits (owner, 2026-11-24), apart from the book writers' 20. Skip the fallback when it says BLOCKED, and settle every reservation, even after a failure.
   - `error`: read the log first. Fix the brief, or do the work yourself. Don't blindly retry.
   - Fallback output gets the same review as Codex output.
+- **Handoff on limit** (owner, 2026-12-01). When a queued worker stops with `failure: rate_limit`, `drain` (or `codex-queue.sh handoff`) creates a **continuation**:
+  - Its brief is `<brief>.cont.md` (from `handoff-brief.sh`: the original task, progress from the event log, and the workdir state).
+  - It runs on the other engine if that engine has room (Codex → Gemini first, Gemini → Codex), else waits for the reset.
+  - It is shown with `↪` in the pane. Each run is continued once, never chained.
+  - Safety:
+    - Only recent failures (6 h, `CODEX_HANDOFF_MAX_AGE`) of runs started **through this queue** are continued.
+    - Direct launches by other sessions are only reported as `UNQUEUED_LIMIT_FAILURES`. Tell their owner; never continue another session's work yourself.
+    - `CODEX_HANDOFF=0` turns automatic continuations off.
+  - `CLAUDE_CANDIDATES` lists continuations neither engine can take now. Run them as Claude subagents only within `claude-fallback-budget.sh`.
+  - Review a continuation like any worker, plus check that it didn't redo or undo finished work.
 - Only Claude drains. Each drained worker still gets a normal review. Drained workers run detached (nohup), so completion notifications don't arrive. Check `~/.claude/codex-runs/` or the pane, or `codex-queue.sh list`.
 
 ## 6. Review (never skip)

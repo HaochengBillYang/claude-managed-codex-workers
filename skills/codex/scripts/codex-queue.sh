@@ -10,6 +10,7 @@ usage_cmd=${CODEX_USAGE_CMD:-"$script_dir/codex-usage.sh"}
 run_cmd=${CODEX_RUN_CMD:-"$script_dir/codex-run.sh"}
 gemini_usage_cmd=${GEMINI_USAGE_CMD:-"$script_dir/gemini-usage.sh"}
 gemini_run_cmd=${GEMINI_RUN_CMD:-"$script_dir/gemini-run.sh"}
+handoff_brief_cmd=${HANDOFF_BRIEF_CMD:-"$script_dir/handoff-brief.sh"}
 
 fail() { printf 'codex-queue: %s\n' "$*" >&2; exit 1; }
 usage() {
@@ -17,6 +18,7 @@ usage() {
 Usage: codex-queue.sh add <effort> <sandbox> <workdir> <brief> [--batch NAME] [--priority N] [--model M] [--engine codex|gemini|auto] [--force]
        codex-queue.sh list [--json]
        codex-queue.sh drain [--max N] [--dry-run]
+       codex-queue.sh handoff [--dry-run]
        codex-queue.sh failed [--json]
        codex-queue.sh requeue <id>
        codex-queue.sh remove <id>
@@ -51,10 +53,32 @@ lock_queue() {
   trap 'exit 143' TERM
 }
 
+publish_queue_entry() {
+  local json_base=$1 timestamp created staging id
+  timestamp=$(date '+%Y%m%d-%H%M%S %s') || return 1
+  created=${timestamp##* }
+  while :; do
+    staging=$(mktemp -d "$queue_dir/.${timestamp% *}-XXXX") || return 1
+    id=${staging##*/.}
+    [[ ! -e $queue_dir/$id.json ]] && break
+    rmdir -- "$staging" || return 1
+  done
+  if jq --arg id "$id" --argjson created_at "$created" \
+    '{$id} + . + {$created_at, status: "queued", launched_at: null, run_log: null}' <<< "$json_base" > "$staging/entry" &&
+    mv -f -- "$staging/entry" "$queue_dir/$id.json"; then
+    rmdir -- "$staging" || return 1
+    printf '%s\n' "$id"
+  else
+    rm -f -- "$staging/entry"
+    rmdir -- "$staging"
+    return 1
+  fi
+}
+
 add_entry() {
   [[ $# -ge 4 ]] || usage
   local effort=$1 sandbox=$2 workdir=$3 brief=$4
-  local force=no batch=adhoc priority=0 model='null' engine=codex name timestamp created id staging
+  local force=no batch=adhoc priority=0 model='null' engine=codex name entry_json id
   shift 4
   case $effort in low|medium|high) ;; *) usage ;; esac
   case $sandbox in read-only|workspace-write) ;; *) usage ;; esac
@@ -81,34 +105,18 @@ add_entry() {
   case $brief in /*) ;; *) brief=$PWD/$brief ;; esac
   name=${brief##*/}
   name=${name%.md}
-  timestamp=$(date '+%Y%m%d-%H%M%S %s') || exit 1
-  created=${timestamp##* }
 
   # Serialize duplicate checks and publication while allowing adds during
   # drain's usage check.
   lock_queue .add-lock
   if [[ $force == no ]]; then check_duplicate "$brief" || exit 1; fi
-  # Hold the ID until its JSON is published, even when adds overlap.
-  while :; do
-    staging=$(mktemp -d "$queue_dir/.${timestamp% *}-XXXX") || exit 1
-    id=${staging##*/.}
-    [[ ! -e $queue_dir/$id.json ]] && break
-    rmdir -- "$staging" || exit 1
-  done
-  if jq -n --arg id "$id" --arg name "$name" --arg batch "$batch" \
+  entry_json=$(jq -n --arg name "$name" --arg batch "$batch" \
     --arg brief "$brief" --arg workdir "$workdir" --arg effort "$effort" \
     --arg sandbox "$sandbox" --arg engine "$engine" --argjson model "$model" \
-    --argjson priority "$priority" --argjson created_at "$created" \
-    '{$id, $name, $batch, $brief, $workdir, $effort, $sandbox, $engine, $model, $priority,
-      $created_at, status: "queued", launched_at: null, run_log: null}' > "$staging/entry" &&
-    mv -f -- "$staging/entry" "$queue_dir/$id.json"; then
-    rmdir -- "$staging" || exit 1
-    printf '%s\n' "$id"
-  else
-    rm -f -- "$staging/entry"
-    rmdir -- "$staging"
-    exit 1
-  fi
+    --argjson priority "$priority" \
+    '{$name, $batch, $brief, $workdir, $effort, $sandbox, $engine, $model, $priority}') || exit 1
+  id=$(publish_queue_entry "$entry_json") || exit 1
+  printf '%s\n' "$id"
 }
 
 queued_entries() {
@@ -298,6 +306,139 @@ launch_entry() {
   return 1
 }
 
+lookup_priority() {
+  local orig_brief=$1 qfile
+  for qfile in "$queue_dir"/*.json; do
+    cat -- "$qfile" 2>/dev/null || [[ ! -e $qfile ]] || return 1
+  done | jq -cs --arg b "$orig_brief" '[.[] | select(.brief == $b)] | sort_by(.created_at) | last | .priority // 0'
+}
+
+run_handoff() {
+  local dry_run=$1 quiet=$2
+  local handoff_codex_slots handoff_gemini_slots
+  local record entry orig_run_id orig_brief workdir sandbox effort orig_batch orig_engine priority
+  local new_engine claude_candidates='' unqueued_failures='' handoff_count=0 cont_brief name cont_batch entry_json id tmp qfile
+
+  handoff_codex_slots=$(engine_slots "$status" "$codex_occupied" 4)
+  handoff_gemini_slots=$(engine_slots "$gemini_status" "$gemini_occupied" 4)
+
+  for record in "$runs_dir"/*.json; do
+    entry=$(jq -c 'select(.failure == "rate_limit" and (.handed_off_to == null) and ((.brief // "") | endswith(".cont.md") | not))' "$record") || {
+      [[ ! -e $record ]] && continue
+      exit 1
+    }
+    [[ -n $entry ]] || continue
+    # Safety (PM review, 2026-12-01): only hand off RECENT failures (ended within
+    # CODEX_HANDOFF_MAX_AGE seconds, default 6 h) of work that came FROM THIS QUEUE (a launched
+    # entry with the same brief). Direct codex-run/gemini-run launches belong to the session that
+    # started them; they are only reported (UNQUEUED_LIMIT_FAILURES), never continued silently.
+    local ended_ok queued_origin
+    ended_ok=$(jq -r --argjson now "$(date +%s)" --argjson max "${CODEX_HANDOFF_MAX_AGE:-21600}" \
+      '((.ended_at // 0) >= ($now - $max))' <<< "$entry") || exit 1
+    [[ $ended_ok == true ]] || continue
+    queued_origin=$(for qfile in "$queue_dir"/*.json; do cat -- "$qfile" 2>/dev/null; done |
+      jq -s --arg b "$(jq -r '.brief // ""' <<< "$entry")" 'any(.[]; .brief == $b and .status == "launched")') || exit 1
+    if [[ $queued_origin != true ]]; then
+      unqueued_failures="${unqueued_failures:+$unqueued_failures }$(jq -r '.id // ""' <<< "$entry")"
+      continue
+    fi
+    {
+      IFS= read -r -d '' orig_run_id && IFS= read -r -d '' orig_brief && IFS= read -r -d '' workdir &&
+        IFS= read -r -d '' sandbox && IFS= read -r -d '' effort && IFS= read -r -d '' orig_batch &&
+        IFS= read -r -d '' orig_engine && IFS= read -r -d '' priority
+    } < <(jq -j '[(.id // ""), (.brief // ""), (.workdir // ""), (.sandbox // "workspace-write"), (.effort // "medium"), (.batch // "adhoc"), (.engine // "codex"), (.priority // "")] | (.[] | tostring) + "\u0000"' <<< "$entry") || exit 1
+
+    if [[ -z $priority ]]; then
+      priority=$(lookup_priority "$orig_brief") || exit 1
+    fi
+
+    local both_blocked=no
+    case $orig_engine in
+      gemini)
+        if engine_allows "$status" "$handoff_codex_slots" 0 "$effort" "$priority"; then
+          new_engine=codex
+        else
+          new_engine=gemini
+          if ! engine_allows "$gemini_status" "$handoff_gemini_slots" 0 "$effort" "$priority"; then
+            both_blocked=yes
+          fi
+        fi
+        ;;
+      *)
+        if engine_allows "$gemini_status" "$handoff_gemini_slots" 0 "$effort" "$priority"; then
+          new_engine=gemini
+        else
+          new_engine=codex
+          if ! engine_allows "$status" "$handoff_codex_slots" 0 "$effort" "$priority"; then
+            both_blocked=yes
+          fi
+        fi
+        ;;
+    esac
+
+    if [[ $dry_run == yes ]]; then
+      if [[ $quiet == no ]]; then
+        printf 'Would handoff %s -> %s\n' "$orig_run_id" "$new_engine"
+      fi
+      continue
+    fi
+
+    command -v "$handoff_brief_cmd" >/dev/null || fail "handoff-brief is unavailable: $handoff_brief_cmd"
+    cont_brief=${orig_brief%.md}.cont.md
+    if ! { "$handoff_brief_cmd" "$record" > "$cont_brief.tmp" && mv -f -- "$cont_brief.tmp" "$cont_brief"; }; then
+      rm -f -- "$cont_brief.tmp"
+      fail "could not write continuation brief: $cont_brief"
+    fi
+
+    name=${cont_brief##*/}
+    name=${name%.md}
+    cont_batch="$orig_batch ↪"
+    entry_json=$(jq -n --arg name "$name" --arg batch "$cont_batch" \
+      --arg brief "$cont_brief" --arg workdir "$workdir" --arg effort "$effort" \
+      --arg sandbox "$sandbox" --arg engine "$new_engine" --arg continues "$orig_run_id" \
+      --argjson priority "$priority" \
+      '{$name, $batch, $brief, $workdir, $effort, $sandbox, $engine, model: null, $priority, $continues}') || exit 1
+    id=$(publish_queue_entry "$entry_json") || exit 1
+
+    tmp=$(mktemp "$record.XXXXXX") || exit 1
+    if ! { jq --arg id "$id" '.handed_off_to = $id' "$record" > "$tmp" &&
+      mv -f -- "$tmp" "$record"; }; then
+      rm -f -- "$tmp"
+      fail "could not mark run record as handed off: $record"
+    fi
+
+    handoff_count=$((handoff_count + 1))
+    if [[ $both_blocked == yes ]]; then
+      claude_candidates="${claude_candidates:+$claude_candidates }$id"
+    fi
+    if [[ $quiet == no ]]; then
+      printf '%s\n' "$id"
+    fi
+  done
+
+  if [[ $quiet == no ]]; then
+    printf 'HANDOFF=%s CLAUDE_CANDIDATES=%s UNQUEUED_LIMIT_FAILURES=%s\n' "$handoff_count" "$claude_candidates" "$unqueued_failures"
+  fi
+}
+
+handoff() {
+  local dry_run=no status=UNKNOWN gemini_status=UNKNOWN codex_5h gemini_5h slots_out
+  local codex_occupied=0 gemini_occupied=0
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --dry-run) dry_run=yes ;;
+      *) usage ;;
+    esac
+    shift
+  done
+  if [[ $dry_run == no ]]; then lock_queue; fi
+  read -r status codex_5h <<< "$(usage_status "$usage_cmd")"
+  read -r gemini_status gemini_5h <<< "$(usage_status "$gemini_usage_cmd")"
+  slots_out=$(occupied_slots) || exit 1
+  IFS=' ' read -r codex_occupied gemini_occupied <<< "$slots_out"
+  run_handoff "$dry_run" no
+}
+
 drain() {
   local max=4 dry_run=no status=UNKNOWN gemini_status=UNKNOWN slots_out
   local codex_occupied=0 gemini_occupied=0 codex_slots=0 gemini_slots=0
@@ -319,6 +460,7 @@ drain() {
   read -r gemini_status gemini_5h <<< "$(usage_status "$gemini_usage_cmd")"
   slots_out=$(occupied_slots) || exit 1
   IFS=' ' read -r codex_occupied gemini_occupied <<< "$slots_out"
+  [[ ${CODEX_HANDOFF:-1} == 0 ]] || run_handoff "$dry_run" yes   # CODEX_HANDOFF=0 turns off automatic continuations
   codex_slots=$(engine_slots "$status" "$codex_occupied" "$max")
   gemini_slots=$(engine_slots "$gemini_status" "$gemini_occupied" "$max")
 
@@ -392,6 +534,7 @@ case ${1:-} in
     esac
     ;;
   drain) shift; drain "$@" ;;
+  handoff) shift; handoff "$@" ;;
   failed)
     # Launched entries whose latest run record (same brief, started at or after launch) failed.
     [[ $# -le 2 ]] || usage
