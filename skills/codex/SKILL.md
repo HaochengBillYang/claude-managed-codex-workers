@@ -60,8 +60,18 @@ The owner's Google AI Pro (a free year, trial-tier entitlement: Gemini 4 Hydroge
   - `gemini-run.sh` retries ONCE on `stalled` or an agy authentication failure (seen right after the Mac woke). It keeps the first attempt as `<brief>.attempt1.*`; `GEMINI_RETRY=0` disables the retry.
   - The core runner is `gemini-run-once.sh`.
   - Keep the Mac on the adapter: sleep on battery stalls every worker.
-- **`--engine auto`:** routes to Codex only, unless `GEMINI_AUTO=1`. Then an auto entry goes to whichever allowed engine has more 5h headroom (a tie goes to Codex). The owner decided this on 2026-12-01; it is switched on only after Gemini passes its live reliability gate (at least 9 of 10 identical runs on AC power).
+- **`--engine auto`:** an auto entry goes to whichever allowed engine has more 5h headroom (a tie goes to Codex). The owner decided this on 2026-12-01, and it has been on by default since Gemini passed all its gates the same day: unit tests, rate limiter, 10/10 live runs, the queue demo and e2e. `GEMINI_AUTO=0` keeps auto Codex-only.
 - **Data scope:** the owner allows Gemini everything Claude sees.
+
+### Colab lane (text-only, experimental)
+A third, text-only worker lane (`scripts/colab-llm.sh [--model TAG] [--think] [--timeout SECONDS] <in.jsonl> <out.jsonl>`) runs an open-weight Ollama model (default `qwen3:14b`) on a free Google Colab T4. No tools, no file edits — just JSONL prompts in (`{"id","prompt","system"?}`) and text answers out (`{"id","response","eval_tokens","seconds"}` or `{"id","error"}`).
+- **Use it for:** bulk text (summaries, first drafts, rewording, classification) that Claude reviews.
+- **NOT for checks or verdicts:** measured `qwen3:14b` caught 0/3 glossary violations without thinking and 2/3 with thinking.
+- **Data scope:** never send private or NDA material (runs on free Google Colab).
+- **Startup cost & allocation:** measured live on 2026-12-01, a 3-prompt run took 25 min end to end: setup, the model pull and the first answer, which took 208 s while the model loaded. After that, answers take about a second each. **Only worth it for large batches** (hundreds of prompts) that neither Codex nor Gemini has room for. Free-tier T4 allocation is flaky and is retried up to 3 times (`no_gpu` if still refused). Runs always use a named session (`colab-llm-<pid>`) and stop only that session on exit.
+- **Reliability:** the input travels inside the remote script, and answers come back as marked stdout lines. The exit code of `colab exec` is not trusted, since it returned 0 after a remote crash. A missing answer becomes an `{"id","error"}` line, and the remote log is kept as `<out>.log`.
+- **Instruction-following is weak:** in the live run it translated terms it was told to keep and answered "Mixed" to a positive/negative/neutral question. Validate its output (allowed labels, term lists) before using it.
+- **Not wired into the queue or `auto`:** call it directly.
 
 ## 2. Pick effort
 

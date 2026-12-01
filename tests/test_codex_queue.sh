@@ -362,12 +362,18 @@ check 'auto entry on Codex uses codex runner' wait_for_file "$WORK/auto-blocked.
 check 'auto entry on Codex records launched_engine codex' jq -e \
   '.launched_engine == "codex"' "$CODEX_QUEUE_DIR/$auto_blocked.json"
 
-unset GEMINI_AUTO
+export GEMINI_AUTO=0
 fixture auto-off
 auto_off=$(enqueue low auto-off --engine auto) || exit 1
 export QUEUE_TEST_STATUS=BLOCKED GEMINI_TEST_STATUS=OK
-check 'with GEMINI_AUTO unset, an auto entry never goes to Gemini' \
+check 'with GEMINI_AUTO=0, an auto entry never goes to Gemini' \
   equal "$("$QUEUE" drain)" 'DRAINED=0 QUEUED=1 STATUS=BLOCKED GEMINI=OK'
+unset GEMINI_AUTO
+fixture auto-default
+auto_default=$(enqueue low auto-default --engine auto) || exit 1
+QUEUE_TEST_STATUS=BLOCKED "$QUEUE" drain >/dev/null || exit 1
+check 'by default (GEMINI_AUTO unset) a blocked Codex sends an auto entry to Gemini' \
+  jq -e '.launched_engine == "gemini"' "$CODEX_QUEUE_DIR/$auto_default.json"
 
 export GEMINI_AUTO=1 QUEUE_TEST_STATUS=OK GEMINI_TEST_STATUS=OK
 fixture auto-headroom-gemini

@@ -16,6 +16,7 @@ Last updated: 2026-11-21. Source of truth if a chat is lost or compacted.
 | Claude writer budget | `~/.claude/skills/codex/scripts/claude-budget.sh` commands: `reserve [label]`, `settle <label>` (use the reservation label), and `status`. Reads `~/.claude/claude-usage.json` (written by the `codex-workers` plugin) and keeps `~/.claude/claude-writer-ledger.json` |
 | Permission allow rules for the four scripts (usage, run, Claude budget, Claude fallback budget) | `~/.claude/settings.json`. Added by the user or by `install.sh`; Claude may not edit its own permissions. |
 | Worker visualizer plugin | `codex-workers`, installed at user scope from this repo's marketplace. Source: `plugins/codex-workers/`. |
+| Colab lane (text-only, experimental) | `~/.claude/skills/codex/scripts/colab-llm.sh` — batch Ollama (`qwen3:14b`) on free Colab T4 for bulk text (summaries, first drafts, rewording, classification) reviewed by Claude; NOT for checks or verdicts (qwen3:14b caught 0/3 glossary violations without thinking, 2/3 with thinking); never send private/NDA material; ~3 min first-run setup (install + pull). |
 | Claude memory | `~/.claude/projects/<project-key>/memory/` (`codex-delegation.md`, `github-account.md`) |
 | GitHub | https://github.com/HaochengBillYang |
 
@@ -79,6 +80,6 @@ Codex writes rate limits into every session log (`~/.codex/sessions/**/*.jsonl`,
 
 ## Gemini lane
 - Antigravity CLI `agy` at `~/.local/bin/agy` (install: `curl -fsSL https://antigravity.google/cli/install.sh | bash`, then sign in once by running `agy` in Terminal.app; the login needs a real terminal). The owner's Google AI Pro is a trial-tier entitlement: Gemini 4 Hydrogen only (low/medium/high/xhigh).
-- `gemini-usage.sh` (live from `agy /usage`) and `gemini-run.sh` mirror the Codex scripts. `gemini-run.sh` retries once on a stall or an agy auth failure (core: `gemini-run-once.sh`; 5-min awake-silence watchdog). `--engine auto` stays Codex-only until `GEMINI_AUTO=1`, which then picks the engine with more 5h headroom. GUI stays Codex-only.
+- `gemini-usage.sh` (live from `agy /usage`) and `gemini-run.sh` mirror the Codex scripts. `gemini-run.sh` retries once on a stall or an agy auth failure (core: `gemini-run-once.sh`; 5-min awake-silence watchdog). `--engine auto` picks the engine with more 5h headroom (on by default since Gemini passed its gates on 2026-12-01; `GEMINI_AUTO=0` keeps it Codex-only). GUI stays Codex-only.
 - Gates before going live: unit tests and the rate-limiter smoke test (passed 2026-12-01: 22/22 against Codex's suite, 7 of 8 planted bugs caught), then, after install, the live Gemini section of `tests/e2e.sh` and a demo batch through the queue.
 - **Handoff on limit:** a queued worker that stops at its usage limit is continued automatically on the other engine (Gemini first for Codex work), from a continuation brief built by `handoff-brief.sh`. It applies only to recent (6 h) queue-started runs. Direct launches by other sessions are only reported. Set `CODEX_HANDOFF=0` to turn it off.

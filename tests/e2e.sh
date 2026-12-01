@@ -29,8 +29,11 @@ echo "== 2. Usage budget"
 usage=$("$SCRIPTS/codex-usage.sh" 2>&1); status=$(printf '%s\n' "$usage" | tail -1)
 check "usage script ends with a STATUS line" sh -c "printf '%s' '$status' | grep -qE '^STATUS=(OK|THROTTLE|BLOCKED|UNKNOWN)'"
 echo "     $status"
-case $status in STATUS=BLOCKED*) echo "Codex is BLOCKED; skipping live runs."; echo "== $PASS passed, $FAIL failed"; exit 1;; esac
+# A Codex block skips only the Codex live runs; the Gemini lane and plugin checks still run.
+codex_live=yes
+case $status in STATUS=BLOCKED*) codex_live=no; echo "Codex is BLOCKED; skipping the live Codex worker and GUI runs.";; esac
 
+if [ $codex_live = yes ]; then
 echo "== 3. Live worker (low effort, workspace-write)"
 cat > "$WORK/brief-e2e.md" <<'EOF'
 # Task
@@ -65,6 +68,7 @@ EOF
   CODEX_BATCH="e2e" "$SCRIPTS/codex-run.sh" low workspace-write "$WORK" "$WORK/brief-gui.md" > "$WORK/gui.out" 2>&1
   check "Calculator shows 69104" grep -q '69,\?104' "$WORK/brief-gui.md.result"
 fi
+fi  # codex_live
 
 AGY=${AGY_BIN:-$HOME/.local/bin/agy}
 if [ $GEMINI = yes ] && [ -x "$AGY" ]; then
@@ -102,4 +106,5 @@ if command -v claude >/dev/null; then
 fi
 
 echo "== $PASS passed, $FAIL failed"
-[ $FAIL -eq 0 ]
+[ $codex_live = yes ] || echo "   (incomplete: Codex was BLOCKED, so its live runs did not run)"
+[ $FAIL -eq 0 ] && [ $codex_live = yes ]
