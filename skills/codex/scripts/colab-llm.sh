@@ -2,6 +2,10 @@
 # Usage: colab-llm.sh [--model TAG] [--think] [--timeout SECONDS] <in.jsonl> <out.jsonl>
 set -u
 
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=colab-common.sh
+. "$SCRIPT_DIR/colab-common.sh"
+
 MODEL_ARG=
 THINK=false
 TIMEOUT=1800
@@ -57,15 +61,10 @@ else
   MODEL=qwen3:14b
 fi
 
-LOCAL_COLAB="$HOME/.local/bin/colab"
-if [ -n "${COLAB_BIN:-}" ]; then COLAB=$COLAB_BIN
-elif [ -x "$LOCAL_COLAB" ]; then COLAB=$LOCAL_COLAB
-else COLAB=$(command -v colab || echo "$LOCAL_COLAB")
-fi
-JQ=$(command -v jq) || JQ=/usr/bin/jq
+colab_resolve_bin
 RUNS_DIR=${CODEX_RUNS_DIR:-"$HOME/.claude/codex-runs"}
 BATCH=${CODEX_BATCH:-adhoc}
-RETRY_BASE=${COLAB_LLM_RETRY_WAIT:-60}
+RETRY_BASE=${COLAB_LLM_RETRY_WAIT:-${COLAB_RETRY_WAIT:-60}}
 
 # Validate input JSONL before making any Colab call or creating a run record.
 if [ ! -f "$in_file" ] || [ ! -r "$in_file" ]; then
@@ -164,32 +163,19 @@ write_final_record() {
   fi
 }
 
-prune_records() (
-  LC_ALL=C
-  shopt -s nullglob
-  records=("$RUNS_DIR"/*.json)
-  excess=$((${#records[@]} - 50))
-  for ((i=0; i<excess; i++)); do
-    candidate=${records[i]}
-    pid=$("$JQ" -r 'select(.status == "running") | .pid |
-      select(type == "number" and . > 0 and . <= 2147483647 and . == floor)' \
-      "$candidate" 2>/dev/null) || continue
-    if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
-      continue
-    fi
-    rm -f -- "$candidate"
-  done
-)
+prune_records() {
+  colab_prune_records "$RUNS_DIR"
+}
 
 work_tmp=$(mktemp -d "${TMPDIR:-/tmp}/colab-llm.XXXXXX") || exit 1
-child_pid=
 session_created=no
+allocating=no
 
 stop_session() {
-  if [ "$session_created" = yes ]; then
+  if [ "$session_created" = yes ] || [ "$allocating" = yes ]; then
     session_created=no
-    COLAB_CLI_REQUEST_TIMEOUT=300 "$COLAB" stop -s "$SESSION" >/dev/null 2>&1 ||
-      printf 'colab-llm: could not stop session %s; check `colab sessions` (a leftover session blocks the free GPU)\n' "$SESSION" >&2
+    allocating=no
+    colab_stop_own "$SESSION" "colab-llm" || true
   fi
 }
 
@@ -200,18 +186,7 @@ cleanup() {
 
 on_signal() {
   trap '' INT TERM HUP
-  if [ -n "$child_pid" ]; then
-    local deadline=$((SECONDS + 5))
-    kill -TERM "$child_pid" 2>/dev/null
-    while kill -0 "$child_pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
-      sleep 0.1
-    done
-    if kill -0 "$child_pid" 2>/dev/null; then
-      kill -KILL "$child_pid" 2>/dev/null
-    fi
-    wait "$child_pid" 2>/dev/null
-    child_pid=
-  fi
+  colab_kill_children
   stop_session
   rm -rf -- "$work_tmp"
   FAILURE=killed
@@ -222,15 +197,6 @@ on_signal() {
 
 trap cleanup EXIT
 trap on_signal INT TERM HUP
-
-run_colab() {
-  COLAB_CLI_REQUEST_TIMEOUT=300 "$@" &
-  child_pid=$!
-  wait "$child_pid"
-  local rc=$?
-  child_pid=
-  return "$rc"
-}
 
 write_record running null null
 prune_records
@@ -398,40 +364,21 @@ if __name__ == "__main__":
     main()
 EOF
 
-# Allocate a named Colab T4 session, retrying up to 3 times (60s, 120s, 240s).
-waits=(1 2 4)
-attempt=0
-max_retries=3
-while :; do
-  run_colab "$COLAB" new -s "$SESSION" --gpu T4 > "$work_tmp/new.log" 2>&1
-  new_rc=$?
-  if [ "$new_rc" -eq 0 ]; then
-    session_created=yes
-    break
-  fi
-  # A timed-out `new` may still have created the session on the server (seen live);
-  # stop our own named session so it cannot block the free GPU. Never touches others.
-  COLAB_CLI_REQUEST_TIMEOUT=300 "$COLAB" stop -s "$SESSION" >/dev/null 2>&1 || true
-  if [ "$attempt" -ge "$max_retries" ]; then
-    cat "$work_tmp/new.log" >&2
-    FAILURE=no_gpu
-    write_final_record failed "$new_rc"
-    prune_records
-    exit "$new_rc"
-  fi
-  wait_sec=$(( RETRY_BASE * waits[attempt] ))
-  attempt=$(( attempt + 1 ))
-  printf 'colab-llm: allocation attempt %d failed; retrying in %ds\n' "$attempt" "$wait_sec" >&2
-  if [ "$wait_sec" -gt 0 ]; then
-    sleep "$wait_sec" &
-    child_pid=$!
-    wait "$child_pid"
-    child_pid=
-  fi
-done
+# Allocate a named Colab T4 session with timeout watchdog and retries.
+allocating=yes
+COLAB_RETRY_WAIT=$RETRY_BASE colab_new_with_retry "$SESSION" "$work_tmp/new.log" "colab-llm" --gpu T4
+new_rc=$?
+allocating=no
+if [ "$new_rc" -ne 0 ]; then
+  FAILURE=no_gpu
+  write_final_record failed "$new_rc"
+  prune_records
+  exit "$new_rc"
+fi
+session_created=yes
 
 exec_log="$work_tmp/exec.log"
-run_colab "$COLAB" exec -s "$SESSION" -f "$remote_py" --timeout "$TIMEOUT" > "$exec_log" 2>&1
+colab_run "$COLAB" exec -s "$SESSION" -f "$remote_py" --timeout "$TIMEOUT" > "$exec_log" 2>&1
 exec_rc=$?
 stop_session
 

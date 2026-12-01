@@ -73,6 +73,12 @@ A third, text-only worker lane (`scripts/colab-llm.sh [--model TAG] [--think] [-
 - **Instruction-following is weak:** in the live run it translated terms it was told to keep and answered "Mixed" to a positive/negative/neutral question. Validate its output (allowed labels, term lists) before using it.
 - **Not wired into the queue or `auto`:** call it directly.
 
+### Colab GPU runner
+**Standing rule:** work that needs a GPU/TPU or heavy numeric compute (CUDA, training, model inference, big matrix work) never runs locally on this Mac (no CUDA GPU) — run it on Colab via `scripts/colab-gpu.sh [--gpu T4|L4|A100|H100|G4 | --tpu V5E1|V6E1 | --cpu] [--in PATH]... [--out DIR] [--pip "pkg1 pkg2"] [--timeout SECONDS] <script.py> [script args...]`.
+- **Split of work:** workers (Codex/Gemini) write the job script plus a tiny CPU smoke test that runs locally; Claude launches the real run on Colab, since workers run sandboxed without the owner's Colab login.
+- **Free tier & limits:** T4 GPU (16 GB, ~65 TFLOPS fp16, 320 GB/s) is the default; V5E1 TPU is listed as eligible on free tier, though allocation was not obtainable in a live attempt. Setup takes ~1–4 min per run, sessions are capped at ~12 h, and never send private or NDA material.
+- **I/O & reliability:** `--in` paths are archived and extracted to `$JOB_IN` (`/content/job/in`); outputs written to `$JOB_OUT` (`/content/job/out`) are downloaded to `--out` (default `<script dir>/<script name>.colab-out/`), with the remote output saved as `<out>/colab.log`. Allocation uses a 900 s per-attempt watchdog (`COLAB_ALLOC_TIMEOUT`) with 3 retries (`no_gpu` if still refused) and stops only its own named session (`colab-gpu-<pid>`).
+
 ## 2. Pick effort
 
 - `low`: single-file or mechanical changes, writing tests for existing code, running test suites, renames, boilerplate, simple GUI steps.

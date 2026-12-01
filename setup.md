@@ -17,6 +17,7 @@ Last updated: 2026-11-21. Source of truth if a chat is lost or compacted.
 | Permission allow rules for the four scripts (usage, run, Claude budget, Claude fallback budget) | `~/.claude/settings.json`. Added by the user or by `install.sh`; Claude may not edit its own permissions. |
 | Worker visualizer plugin | `codex-workers`, installed at user scope from this repo's marketplace. Source: `plugins/codex-workers/`. |
 | Colab lane (text-only, experimental) | `~/.claude/skills/codex/scripts/colab-llm.sh` — batch Ollama (`qwen3:14b`) on free Colab T4 for bulk text (summaries, first drafts, rewording, classification) reviewed by Claude; NOT for checks or verdicts (qwen3:14b caught 0/3 glossary violations without thinking, 2/3 with thinking); never send private/NDA material; ~3 min first-run setup (install + pull). |
+| Colab GPU runner | `~/.claude/skills/codex/scripts/colab-gpu.sh` — runs any Python GPU/TPU/compute job on Colab (default T4; `--in`, `--out`, `--pip`, `--timeout`), sharing `colab-common.sh` (900 s allocation watchdog, retries, own-session stop); workers write the script + local CPU smoke test and Claude launches Colab; never send private/NDA material. |
 | Claude memory | `~/.claude/projects/<project-key>/memory/` (`codex-delegation.md`, `github-account.md`) |
 | GitHub | https://github.com/HaochengBillYang |
 

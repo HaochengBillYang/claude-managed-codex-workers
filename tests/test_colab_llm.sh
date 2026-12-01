@@ -52,6 +52,10 @@ case $sub in
     done
     n=$(( $(cat "$NEW_COUNTER" 2>/dev/null || echo 0) + 1 ))
     echo "$n" > "$NEW_COUNTER"
+    if [ "${NEW_HANG:-no}" = yes ]; then
+      trap 'exit 143' TERM
+      while :; do sleep 0.2; done
+    fi
     if [ "$n" -le "${NEW_FAIL_COUNT:-0}" ]; then
       if [ $((n % 2)) -eq 1 ]; then
         echo "Error: Allocation refused (precondition failed)" >&2
@@ -416,6 +420,34 @@ COLAB_BIN="$STUB_COLAB" CODEX_RUNS_DIR="$d/runs" COLAB_LOG="$d/colab.log" \
   NEW_COUNTER="$d/new.count" STUB_VM="$d/vm" "$RUN" "$d/in.jsonl" "$d/out.jsonl" >/dev/null 2>"$d/err"
 expect 'duplicate ids exit 2' "$?" 2
 if [ ! -s "$d/colab.log" ] && grep -q 'duplicate id' "$d/err"; then ok 'duplicate ids: no colab call, clear message'; else bad 'duplicate ids: no colab call, clear message'; fi
+
+echo '== 11. Hanging colab new with COLAB_ALLOC_TIMEOUT=2 -> no_gpu after retries, own-session stops only'
+d=$(setup_case hangnew)
+printf '{"id":"p1","prompt":"hi"}\n' > "$d/in.jsonl"
+t0=$(date +%s)
+COLAB_BIN="$STUB_COLAB" CODEX_RUNS_DIR="$d/runs" COLAB_LOG="$d/colab.log" \
+  NEW_COUNTER="$d/new.count" NEW_HANG=yes COLAB_ALLOC_TIMEOUT=2 STUB_VM="$d/vm" \
+  "$RUN" "$d/in.jsonl" "$d/out.jsonl" >/dev/null 2>"$d/err"
+rc=$?
+t1=$(date +%s)
+elapsed=$((t1 - t0))
+if [ "$rc" -ne 0 ]; then ok "hanging new exits nonzero (rc=$rc)"; else bad 'hanging new exits nonzero (got 0)'; fi
+expect 'hanging new record status/failure' \
+  "$(jq -r '"\(.status) \(.failure)"' "$d/runs"/*.json)" 'failed no_gpu'
+expect 'hanging new made 4 new attempts' "$(grep -c ' new ' "$d/colab.log")" 4
+created=$(sed -n 's/.* new -s \([^ ]*\).*/\1/p' "$d/colab.log" | head -n 1)
+expect 'each timed-out new is followed by own-session stop' \
+  "$(grep -c " stop -s $created\$" "$d/colab.log")" 4
+if ! grep ' stop ' "$d/colab.log" | grep -qv " stop -s $created\$" && ! grep -q -- '--all' "$d/colab.log"; then
+  ok 'hanging new stops own session only and never --all'
+else
+  bad 'hanging new stops own session only and never --all'
+fi
+if [ "$elapsed" -ge 6 ] && [ "$elapsed" -lt 25 ]; then
+  ok "hanging new finished promptly via 2s watchdog (elapsed=${elapsed}s)"
+else
+  bad "hanging new timing unexpected (elapsed=${elapsed}s, expected 6..24s)"
+fi
 
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

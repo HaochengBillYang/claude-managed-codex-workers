@@ -53,6 +53,8 @@ jobs:
         run: bash tests/test_handoff_brief.sh
       - name: Test the Colab LLM batch runner
         run: bash tests/test_colab_llm.sh
+      - name: Test the Colab GPU runner
+        run: bash tests/test_colab_gpu.sh
       - uses: actions/setup-node@v4
         with:
           node-version: '24'

@@ -47,6 +47,7 @@ Codex   5h █░░░░░░░░░    9%  resets 23:10       wk ██░
 | `skills/codex/scripts/gemini-run.sh`, `gemini-usage.sh` | Second worker engine: Gemini via Antigravity CLI `agy` (Google AI Pro). Same run records, pane and queue as Codex (`codex-queue.sh add --engine gemini|auto`) |
 | `skills/codex/scripts/handoff-brief.sh` | Builds the continuation brief used when a worker stops at its usage limit (`codex-queue.sh handoff`; runs automatically in `drain`) |
 | `skills/codex/scripts/colab-llm.sh` | Experimental text-only Colab T4 + Ollama (`qwen3:14b`) batch runner for bulk text (summaries, first drafts, rewording, classification) reviewed by Claude; NOT for checks or verdicts (0/3 glossary violations caught without thinking, 2/3 with thinking); never send private/NDA material; ~3 min first-run setup |
+| `skills/codex/scripts/colab-gpu.sh` | General Colab GPU/TPU Python runner (`--gpu`, `--tpu`, `--cpu`, `--in`, `--out`, `--pip`, `--timeout`) using `colab-common.sh` (900 s allocation watchdog + retries); runs heavy numeric/CUDA/ML jobs off the Mac; never send private/NDA material |
 | `docs/codex-workers-design.md` | Design of the worker visualizer |
 | `DESIGN.md`, `lib/`, `test/` | Smoke-test project (token-bucket rate limiter) built by two Codex workers |
 
