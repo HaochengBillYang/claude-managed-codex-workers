@@ -10,11 +10,13 @@ import type {
   KaggleCompute,
   KaggleQuotaWindow,
   LocalCompute,
+  LogSegment,
   RunRecord,
   RunStatus,
   UsageWindow,
   VersionDrift,
   Worker,
+  WorkerLog,
 } from '../types'
 
 const PANE = 'codex-workers'
@@ -26,6 +28,7 @@ let GEMINI_USAGE_SCRIPT = ''
 let COMPUTE_USAGE_SCRIPT = ''
 const RUN_FILE = /^\d{8}-\d{6}-\d+\.json$/
 const TAIL_BYTES = 64 * 1024
+export const LOG_LINES = 12
 const PANE_WINDOW = 30 * 60
 const BAND_WINDOW = 60
 const SPINNER = Array.from('⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏')
@@ -57,6 +60,8 @@ const compute = atom({ plugin: 'codex-workers', key: 'compute' } as const,
   null as ComputeUsage | null, { shape: 'compute-1' })
 const seenIds = atom({ plugin: 'codex-workers', key: 'seenIds' } as const,
   [], { shape: 'seen-1' })
+const expanded = atom({ plugin: 'codex-workers', key: 'expanded' } as const,
+  [], { shape: 'expanded-1' })
 const drift = atom({ plugin: 'codex-workers', key: 'drift' } as const, null)
 const paneOpen = atom({ plugin: 'codex-workers', key: 'paneOpen' } as const, false)
 const queue = atom({ plugin: 'codex-workers', key: 'queue' } as const,
@@ -71,11 +76,11 @@ async function openPane($: EngineInterface) {
 }
 
 async function readRenderState($: EngineInterface) {
-  const [{ workers, now }, codex, gemini, claude, versionDrift, { queued }, computeSnapshot] = await Promise.all([
+  const [{ workers, now }, codex, gemini, claude, versionDrift, { queued }, computeSnapshot, expandedIds] = await Promise.all([
     read($, runs), read($, usage), read($, geminiUsage), read($, claudeUsage), read($, drift), read($, queue),
-    read($, compute),
+    read($, compute), read($, expanded),
   ])
-  return { workers, now, codex, gemini, claude, versionDrift, queued, compute: computeSnapshot }
+  return { workers, now, codex, gemini, claude, versionDrift, queued, compute: computeSnapshot, expandedIds }
 }
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -184,6 +189,27 @@ function firstLine(text: string): string {
   return text.split(/\r?\n/, 1)[0]?.trim() ?? ''
 }
 
+function firstNonEmptyLine(text: string): string {
+  return text.split(/\r?\n/).map(line => line.trim()).find(Boolean) ?? ''
+}
+
+function cleanLine(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trimEnd()
+}
+
+function cleanCodexCommand(raw: string): string {
+  const stripped = raw.trim().replace(/^\/bin\/zsh -lc\s+/, '').replace(/^(['"])([\s\S]*)\1$/, '$2')
+  return stripped.replace(/\s*\r?\n\s*/g, ' ').trim()
+}
+
+function extractFilePaths(item: Record<string, unknown>): string[] {
+  if (!Array.isArray(item.changes)) return []
+  return item.changes.flatMap(change => {
+    const path = object(change)?.path
+    return typeof path === 'string' && path ? [path] : []
+  })
+}
+
 function codexActivity(event: Record<string, unknown>): string | undefined {
   if (event.type !== 'item.started' && event.type !== 'item.updated'
     && event.type !== 'item.completed') return undefined
@@ -193,19 +219,15 @@ function codexActivity(event: Record<string, unknown>): string | undefined {
   switch (item.type) {
     case 'command_execution': {
       if (typeof item.command !== 'string') return undefined
-      const command = item.command.trim().replace(/^\/bin\/zsh -lc\s+/, '')
-        .replace(/^(['"])([\s\S]*)\1$/, '$2')
-      return command ? '$ ' + command.replace(/\s*\r?\n\s*/g, ' ') : undefined
+      const command = cleanCodexCommand(item.command)
+      return command ? '$ ' + command : undefined
     }
     case 'agent_message': {
       const line = typeof item.text === 'string' ? firstLine(item.text) : ''
       return line || undefined
     }
     case 'file_change': {
-      const paths = Array.isArray(item.changes) ? item.changes.flatMap(change => {
-        const path = object(change)?.path
-        return typeof path === 'string' && path ? [path] : []
-      }) : []
+      const paths = extractFilePaths(item)
       return paths.length ? 'edit ' + paths.join(', ') : 'file_change'
     }
     case 'reasoning':
@@ -238,6 +260,239 @@ export function activityFromEvents(tail: string, cutAtStart = false): string | u
     if (activity) return activity
   }
   return undefined
+}
+
+function commandSegments(command: string, exitCode: number | null, running: boolean): Segment[] {
+  const cmd = cleanLine(command)
+  if (exitCode !== null) {
+    if (exitCode !== 0) {
+      return [{ text: '$ ' + cmd + ' ', dimColor: true }, { text: '→ exit ' + exitCode, color: 'red' }]
+    }
+    return [{ text: '$ ' + cmd + ' → exit 0', dimColor: true }]
+  }
+  return [{ text: '$ ' + cmd + (running ? ' → running' : ''), dimColor: true }]
+}
+
+function codexItemSegments(eventType: string, item: Record<string, unknown>): Segment[] | undefined {
+  if (typeof item.type !== 'string' || !item.type) return undefined
+  switch (item.type) {
+    case 'command_execution': {
+      if (typeof item.command !== 'string') return undefined
+      const command = cleanCodexCommand(item.command)
+      if (!command) return undefined
+      const exitCode = typeof item.exit_code === 'number' && Number.isInteger(item.exit_code) ? item.exit_code : null
+      const running = exitCode === null && (eventType === 'item.started' || item.status === 'in_progress')
+      return commandSegments(command, exitCode, running)
+    }
+    case 'file_change': {
+      const paths = extractFilePaths(item)
+      return [{ text: cleanLine('✎ ' + (paths.length ? paths.join(', ') : 'file_change')), dimColor: true }]
+    }
+    case 'agent_message': {
+      const line = typeof item.text === 'string' ? firstNonEmptyLine(item.text) : ''
+      return line ? [{ text: cleanLine('“' + line + '”'), dimColor: true }] : undefined
+    }
+    case 'reasoning':
+      return undefined
+    default:
+      return [{ text: cleanLine('· ' + item.type), dimColor: true }]
+  }
+}
+
+export function codexLogEntries(tail: string, cutAtStart = false): Segment[][] {
+  const lines = tail.split(/\r?\n/)
+  const entries: Segment[][] = []
+  const byId = new Map<string, number>()
+  for (let index = Number(cutAtStart); index < lines.length; index += 1) {
+    const event = json(lines[index] ?? '')
+    if (!event) continue
+    if (event.type !== 'item.started' && event.type !== 'item.updated' && event.type !== 'item.completed') continue
+    const item = object(event.item)
+    if (!item) continue
+    const segments = codexItemSegments(event.type, item)
+    if (!segments) continue
+    const id = typeof item.id === 'string' && item.id ? item.id : undefined
+    if (id !== undefined) {
+      const existing = byId.get(id)
+      if (existing !== undefined) {
+        entries[existing] = segments
+        continue
+      }
+      byId.set(id, entries.length)
+    }
+    entries.push(segments)
+  }
+  return entries
+}
+
+type GeminiStep =
+  | { kind: 'tool'; toolName: string; commandLine: string; path: string; state: string; output: string }
+  | { kind: 'agent_response'; text: string }
+
+function parseGeminiExit(output: string): number | null {
+  const match = output.match(/Command exited with code (-?\d+)\./)
+  return match ? Number(match[1]) : null
+}
+
+function geminiStepSegments(step: GeminiStep): Segment[] | undefined {
+  if (step.kind === 'agent_response') {
+    const line = firstNonEmptyLine(step.text)
+    return line ? [{ text: cleanLine('“' + line + '”'), dimColor: true }] : undefined
+  }
+  const name = step.toolName
+  if (name === 'run_command') {
+    if (!step.commandLine) return [{ text: '· run_command', dimColor: true }]
+    const command = step.commandLine.replace(/\s*\r?\n\s*/g, ' ').trim()
+    const exitCode = step.state === 'DONE' ? parseGeminiExit(step.output) : null
+    return commandSegments(command, exitCode, step.state === 'ACTIVE')
+  }
+  if (name === 'edit_file') {
+    return [{ text: cleanLine(step.path ? '✎ ' + step.path : '✎ edit_file'), dimColor: true }]
+  }
+  if (name === 'read_file') {
+    return [{ text: cleanLine(step.path ? '· read ' + step.path : '· read_file'), dimColor: true }]
+  }
+  return name ? [{ text: cleanLine('· ' + name), dimColor: true }] : undefined
+}
+
+export function geminiLogEntries(tail: string, cutAtStart = false): Segment[][] {
+  const lines = tail.split(/\r?\n/)
+  const steps: GeminiStep[] = []
+  const byStepIndex = new Map<number, number>()
+  for (let index = Number(cutAtStart); index < lines.length; index += 1) {
+    const event = json(lines[index] ?? '')
+    if (!event || event.event !== 'step_update') continue
+    const step = object(event.step_update)
+    if (!step || typeof step.step_type !== 'string') continue
+    const stepIndex = typeof step.step_index === 'number' && Number.isFinite(step.step_index)
+      ? step.step_index
+      : undefined
+    if (step.step_type === 'agent_response') {
+      const delta = typeof step.text_delta === 'string' ? step.text_delta : ''
+      const existingIdx = stepIndex !== undefined ? byStepIndex.get(stepIndex) : undefined
+      const existing = existingIdx !== undefined ? steps[existingIdx] : undefined
+      if (existing && existing.kind === 'agent_response') {
+        existing.text += delta
+      } else {
+        if (stepIndex !== undefined) byStepIndex.set(stepIndex, steps.length)
+        steps.push({ kind: 'agent_response', text: delta })
+      }
+      continue
+    }
+    if (step.step_type === 'tool') {
+      const toolInfo = object(step.tool_info)
+      const toolName = typeof step.tool_name === 'string' && step.tool_name
+        ? step.tool_name
+        : typeof toolInfo?.name === 'string' ? toolInfo.name : ''
+      const params = object(toolInfo?.parameters) ?? object(step.parameters)
+      const commandLine = typeof params?.CommandLine === 'string' ? params.CommandLine : ''
+      const path = typeof params?.Path === 'string' ? params.Path
+        : typeof params?.path === 'string' ? params.path : ''
+      const state = typeof step.state === 'string' ? step.state : ''
+      const output = typeof toolInfo?.output === 'string' ? toolInfo.output : ''
+      const existingIdx = stepIndex !== undefined ? byStepIndex.get(stepIndex) : undefined
+      const existing = existingIdx !== undefined ? steps[existingIdx] : undefined
+      if (existing && existing.kind === 'tool') {
+        if (toolName) existing.toolName = toolName
+        if (commandLine) existing.commandLine = commandLine
+        if (path) existing.path = path
+        if (state) existing.state = state
+        if (output) existing.output = output
+      } else {
+        if (stepIndex !== undefined) byStepIndex.set(stepIndex, steps.length)
+        steps.push({ kind: 'tool', toolName, commandLine, path, state, output })
+      }
+    }
+  }
+  return steps.flatMap(step => {
+    const segments = geminiStepSegments(step)
+    return segments ? [segments] : []
+  })
+}
+
+const MARKER_LINE = /^\s*@@[^@]+@@/
+
+function textToLogEntries(lines: string[]): Segment[][] {
+  const entries: Segment[][] = []
+  for (const raw of lines) {
+    if (MARKER_LINE.test(raw)) continue
+    const line = cleanLine(raw)
+    if (!line.trim()) continue
+    entries.push([{ text: line, dimColor: true }])
+  }
+  return entries
+}
+
+export function colabLogEntries(tail: string, cutAtStart = false): Segment[][] {
+  const lines = tail.split(/\r?\n/)
+  return textToLogEntries(cutAtStart ? lines.slice(1) : lines)
+}
+
+function parseKaggleObjects(tail: string, cutAtStart: boolean): Record<string, unknown>[] {
+  if (!cutAtStart) {
+    try {
+      const parsed = JSON.parse(tail)
+      if (Array.isArray(parsed)) return parsed.flatMap(item => { const o = object(item); return o ? [o] : [] })
+    } catch {
+      // Fall through to line-based parsing for streaming or partial arrays.
+    }
+  }
+  const lines = tail.split(/\r?\n/)
+  const objects: Record<string, unknown>[] = []
+  for (let index = Number(cutAtStart); index < lines.length; index += 1) {
+    const trimmed = (lines[index] ?? '').trim()
+    if (!trimmed || trimmed === '[' || trimmed === ']') continue
+    const stripped = trimmed.replace(/^\[/, '').replace(/\]$/, '').replace(/^,+|,+$/g, '').trim()
+    if (!stripped) continue
+    const single = json(stripped)
+    if (single) {
+      objects.push(single)
+      continue
+    }
+    try {
+      const array = JSON.parse('[' + stripped + ']')
+      if (Array.isArray(array)) {
+        for (const item of array) {
+          const o = object(item)
+          if (o) objects.push(o)
+        }
+      }
+    } catch {
+      // Drop partial or unparseable fragments.
+    }
+  }
+  return objects
+}
+
+export function kaggleLogEntries(tail: string, cutAtStart = false): Segment[][] {
+  const lines: string[] = []
+  for (const obj of parseKaggleObjects(tail, cutAtStart)) {
+    if (typeof obj.data !== 'string') continue
+    lines.push(...obj.data.split(/\r?\n/))
+  }
+  return textToLogEntries(lines)
+}
+
+export function logFromTail(record: RunRecord, path: string, tail: string, cutAtStart: boolean): WorkerLog {
+  const basename = path.split('/').pop() ?? path
+  const entries = record.engine === 'colab' ? colabLogEntries(tail, cutAtStart)
+    : record.engine === 'kaggle' ? kaggleLogEntries(tail, cutAtStart)
+    : record.engine === 'gemini' ? geminiLogEntries(tail, cutAtStart)
+    : codexLogEntries(tail, cutAtStart)
+  return {
+    lines: entries.slice(-LOG_LINES),
+    earlier: Math.max(0, entries.length - LOG_LINES),
+    basename,
+  }
+}
+
+export function toggleId(ids: string[], id: string): string[] {
+  return ids.includes(id) ? ids.filter(item => item !== id) : [...ids, id]
+}
+
+export function pruneExpanded(ids: string[], workers: Worker[]): string[] {
+  const present = new Set(workers.map(worker => worker.record.id))
+  return ids.filter(id => present.has(id))
 }
 
 export function formatElapsed(startedAt: number, endedAt: number): string {
@@ -400,12 +655,29 @@ export function formatClaudeReset(resetsAt: string | null, nowMs: number): strin
     ? time : WEEKDAYS[reset.getDay()] + ' ' + time
 }
 
-async function readActivity($: EngineInterface, path: string): Promise<string | undefined> {
+function logPathForWorker(record: RunRecord): string | undefined {
+  if (record.engine === 'colab') {
+    return record.out ? record.out.replace(/\/+$/, '') + '/colab.log' : undefined
+  }
+  if (record.engine === 'kaggle') {
+    return record.out ? record.out.replace(/\/+$/, '') + '/kaggle.log' : undefined
+  }
+  return record.events
+}
+
+async function readTail(
+  $: EngineInterface, path: string,
+): Promise<{ tail: string; cutAtStart: boolean } | undefined> {
   const { size, kind } = await $.fs.stat(path)
   if (kind !== 'file' || size === 0) return undefined
   const offset = Math.max(0, size - TAIL_BYTES)
   const tail = await $.fs.read(path, { offset, length: size - offset })
-  return activityFromEvents(tail, offset > 0)
+  return { tail, cutAtStart: offset > 0 }
+}
+
+async function readActivity($: EngineInterface, path: string): Promise<string | undefined> {
+  const chunk = await readTail($, path)
+  return chunk ? activityFromEvents(chunk.tail, chunk.cutAtStart) : undefined
 }
 
 async function checkPid($: EngineInterface, pid: number): Promise<boolean | undefined> {
@@ -417,30 +689,62 @@ async function checkPid($: EngineInterface, pid: number): Promise<boolean | unde
 }
 
 async function readWorker(
-  $: EngineInterface, record: RunRecord, prior: Worker | undefined, now: number, checkLiveness: boolean,
+  $: EngineInterface, record: RunRecord, prior: Worker | undefined, now: number,
+  checkLiveness: boolean, isExpanded: boolean,
 ): Promise<Worker> {
   const previous = prior?.record.pid === record.pid ? prior : undefined
+  const isGpu = record.engine === 'colab' || record.engine === 'kaggle'
+  const logPath = isExpanded ? logPathForWorker(record) : undefined
+
   if (record.status !== 'running') {
     const resultLine = !record.result
       ? ''
       : prior?.record.result === record.result && prior.resultLine
         ? prior.resultLine
         : await $.fs.read(record.result, { offset: 0, length: 4096 }).then(firstLine).catch(() => '')
-    return { record, resultLine, activity: '', lostAt: null }
+    let log: WorkerLog | undefined
+    if (isExpanded) {
+      const chunk = logPath ? await readTail($, logPath).catch(() => undefined) : undefined
+      log = chunk && logPath
+        ? logFromTail(record, logPath, chunk.tail, chunk.cutAtStart)
+        : { lines: [], earlier: 0, basename: '' }
+    }
+    return { record, resultLine, activity: '', lostAt: null, ...(log ? { log } : {}) }
   }
 
   const alive = checkLiveness
     ? await checkPid($, record.pid).catch(() => undefined)
     : undefined
   const lostAt = applyLiveness(record, previous?.lostAt ?? null, alive, now)
-  const activity = lostAt === null && record.events
-    ? await readActivity($, record.events).catch(() => undefined)
-    : undefined
+
+  let activity: string | undefined
+  let log: WorkerLog | undefined
+  if (isExpanded) {
+    if (isGpu && !logPath) {
+      log = { lines: [], earlier: 0, basename: '', waiting: true }
+    } else if (logPath) {
+      const chunk = await readTail($, logPath).catch(() => undefined)
+      if (chunk) {
+        log = logFromTail(record, logPath, chunk.tail, chunk.cutAtStart)
+        if (!isGpu && lostAt === null) {
+          activity = activityFromEvents(chunk.tail, chunk.cutAtStart)
+        }
+      } else {
+        log = { lines: [], earlier: 0, basename: '' }
+      }
+    } else {
+      log = { lines: [], earlier: 0, basename: '' }
+    }
+  } else if (lostAt === null && record.events) {
+    activity = await readActivity($, record.events).catch(() => undefined)
+  }
+
   return {
     record,
     activity: activity?.slice(0, 4096) ?? previous?.activity ?? '',
     lostAt,
     resultLine: '',
+    ...(log ? { log } : {}),
   }
 }
 
@@ -491,7 +795,7 @@ export function workerRow(worker: Worker, now: number, columns: number, nameWidt
 }
 
 type UsageColor = 'yellow' | 'red'
-type Segment = { text: string; color?: UsageColor; dimColor?: boolean }
+type Segment = LogSegment
 
 function renderSegments(Text: ReturnType<EngineInterface['ui']['resolve']>['Text'], segments: Segment[]) {
   return segments.map(({ text, color, dimColor }) => (
@@ -536,6 +840,51 @@ function clipRow(segments: Segment[], columns: number): Segment[] {
     remaining -= characters.length
   }
   return result
+}
+
+const LOG_INDENT = '    '
+
+function finishedSummary(worker: Worker, now: number): string {
+  const { record } = worker
+  const status = workerStatus(worker)
+  const elapsed = formatElapsed(record.started_at, finishedAt(worker) ?? now)
+  const statusText = record.failure
+    ? `${status} (${record.failure})`
+    : status === 'failed' && record.exit_code !== null
+      ? `failed (exit ${record.exit_code})`
+      : status
+  const parts = [statusText, elapsed]
+  if (worker.resultLine) parts.push(cleanLine(worker.resultLine))
+  return parts.join(' · ')
+}
+
+export function expandedLogRows(worker: Worker, now: number, columns: number): Segment[][] {
+  try {
+    const rows: Segment[][] = []
+    const log = worker.log
+    if (log?.waiting || (!log && worker.record.status === 'running'
+      && (worker.record.engine === 'colab' || worker.record.engine === 'kaggle') && !worker.record.out)) {
+      rows.push(clipRow([{ text: LOG_INDENT + 'waiting for output…', dimColor: true }], columns))
+    } else if (!log || log.lines.length === 0) {
+      rows.push(clipRow([{ text: LOG_INDENT + 'no log yet', dimColor: true }], columns))
+    } else {
+      for (const entry of log.lines.slice(-LOG_LINES)) {
+        rows.push(clipRow([{ text: LOG_INDENT, dimColor: true }, ...entry], columns))
+      }
+      if (log.earlier > 0) {
+        rows.push(clipRow([{
+          text: `${LOG_INDENT}… ${log.earlier} earlier steps · full log: ${log.basename}`,
+          dimColor: true,
+        }], columns))
+      }
+    }
+    if (workerStatus(worker) !== 'running') {
+      rows.push(clipRow([{ text: LOG_INDENT + finishedSummary(worker, now), dimColor: true }], columns))
+    }
+    return rows
+  } catch {
+    return [clipRow([{ text: LOG_INDENT + 'no log yet', dimColor: true }], columns)]
+  }
 }
 
 function summarizeCounts(counts: ReturnType<typeof bandCounts>, now: number): string {
@@ -1133,8 +1482,10 @@ export const register: Register = on => {
               return parseRun(text, id) ?? byId.get(id)?.record
             }))
         const checkLiveness = now - lastLiveness >= 5
+        const expandedIds = await read($, expanded)
+        const expandedSet = new Set(expandedIds)
         const workers = await Promise.all(records.flatMap(record => record
-          ? [readWorker($, record, byId.get(record.id), now, checkLiveness)]
+          ? [readWorker($, record, byId.get(record.id), now, checkLiveness, expandedSet.has(record.id))]
           : []))
         if (checkLiveness && workers.some(worker => worker.record.status === 'running')) lastLiveness = now
 
@@ -1148,6 +1499,9 @@ export const register: Register = on => {
             || (!prior && isCurrent(worker, endedAt => endedAt >= now - BAND_WINDOW) && worker.record.status !== 'running')
         })
         await update($, runs, () => ({ now, workers }))
+        if (pruneExpanded(expandedIds, workers).length !== expandedIds.length) {
+          await update($, expanded, current => pruneExpanded(current, workers))
+        }
         void refreshUsage(now)
         void refreshCompute(now)
         if (newRun && (!(await read($, paneOpen)) || !(await $.ui.panes()).some(pane => pane.id === PANE))) {
@@ -1183,11 +1537,14 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text } = $.ui.resolve(e)
-    const [{ workers, now, codex, gemini, claude, versionDrift, queued, compute: computeSnapshot }, nowMs] = await Promise.all([
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const [{ workers, now, codex, gemini, claude, versionDrift, queued, compute: computeSnapshot, expandedIds }, nowMs] = await Promise.all([
       readRenderState($), $.clock.now(),
     ])
     const groups = groupWorkers(workers, now)
+    const visibleIds = groups.flatMap(group => group.workers.map(worker => worker.record.id))
+    const expandedSet = new Set(expandedIds)
+    const allExpanded = visibleIds.length > 0 && visibleIds.every(id => expandedSet.has(id))
     const columns = e.props.bodyColumns
     const longestName = Math.max(1, ...groups.flatMap(group =>
       group.workers.map(worker => Array.from(displayName(worker.record)).length)))
@@ -1223,6 +1580,14 @@ export const register: Register = on => {
             {`codex-workers ${versionDrift.loaded} loaded, ${versionDrift.installed} installed — run /reload-plugins`}
           </Text>
         )}
+        {visibleIds.length > 0 && (
+          <Button
+            key="expand-all"
+            plain
+            label={clip(allExpanded ? '▾ collapse all' : '▸ expand all', columns)}
+            onPress={() => update($, expanded, () => allExpanded ? [] : visibleIds)}
+          />
+        )}
         {groups.length === 0 && <Text dimColor>No Codex workers yet.</Text>}
         {groups.map(group => {
           const count = group.workers.length
@@ -1232,11 +1597,30 @@ export const register: Register = on => {
           return (
             <Box flexDirection="column">
               <Text bold wrap="truncate-end">{clip(batch + ' '.repeat(gap) + stats, columns)}</Text>
-              {group.workers.map(worker => (
-                <Text wrap="truncate-end" dimColor={workerStatus(worker) !== 'running'}>
-                  {workerRow(worker, now, columns, nameWidth)}
-                </Text>
-              ))}
+              {group.workers.map(worker => {
+                const id = worker.record.id
+                const isExpanded = expandedSet.has(id)
+                const row = workerRow(worker, now, Math.max(0, columns - 2), nameWidth)
+                const toggleGlyph = isExpanded ? '▾ ' : '▸ '
+                const label = clip('  ' + toggleGlyph + (row.startsWith('  ') ? row.slice(2) : row), columns)
+                return (
+                  <Box flexDirection="column">
+                    <Button
+                      key={id}
+                      plain
+                      onPress={() => update($, expanded, ids => toggleId(ids, id))}
+                    >
+                      {/* A Text child keeps the row's look (finished rows dim) and stays findable. */}
+                      <Text wrap="truncate-end" dimColor={workerStatus(worker) !== 'running'}>{label}</Text>
+                    </Button>
+                    {isExpanded && expandedLogRows(worker, now, columns).map(logRow => (
+                      <Box flexDirection="row">
+                        {renderSegments(Text, logRow)}
+                      </Box>
+                    ))}
+                  </Box>
+                )
+              })}
             </Box>
           )
         })}

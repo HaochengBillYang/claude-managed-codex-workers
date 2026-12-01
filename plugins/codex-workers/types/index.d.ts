@@ -25,11 +25,21 @@ export type RunRecord = {
   quota?: string
 }
 
+export type LogSegment = { text: string; color?: 'yellow' | 'red'; dimColor?: boolean }
+
+export type WorkerLog = {
+  lines: LogSegment[][]
+  earlier: number
+  basename: string
+  waiting?: boolean
+}
+
 export type Worker = {
   record: RunRecord
   activity: string
   lostAt: number | null
   resultLine: string
+  log?: WorkerLog
 }
 
 export type WorkersSnapshot = { now: number; workers: Worker[] }
@@ -107,6 +117,7 @@ declare module 'claude-code' {
       claudeUsage: Shaped<ClaudeUsage>
       compute: Shaped<ComputeUsage | null>
       seenIds: Shaped<string[]>
+      expanded: Shaped<string[]>
       paneOpen: boolean
       drift: VersionDrift | null
       queue: Shaped<{ queued: number }>

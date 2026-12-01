@@ -1,13 +1,22 @@
 import { expect, test } from 'claude-code/testing'
 import type { SessionUsage } from 'claude-code'
 import {
+  LOG_LINES,
   activityFromEvents,
   applyLiveness,
   bandCounts,
   claudeUsageFile,
+  codexLogEntries,
+  colabLogEntries,
   computeFooterRows,
   detectDrift,
+  expandedLogRows,
+  geminiLogEntries,
   isNewerVersion,
+  kaggleLogEntries,
+  logFromTail,
+  pruneExpanded,
+  toggleId,
   usageFileState,
   planUsageFileWrite,
   extractClaudeUsage,
@@ -1166,4 +1175,293 @@ test('gpu worker records parse without codex fields and display engine and accel
 
   const colab = worker({ name: 'tpu-job', engine: 'colab', model: 'V5E1', status: 'done', exit_code: 0, ended_at: 4230 })
   expect(workerRow(colab, 4260, 120, 8)).toBe('  ✓ tpu-job   colab V5E1  00:30   exit 0')
+})
+
+test('codex log formats exit 0, red exit != 0, file changes, messages, running commands and skips reasoning', () => {
+  const tail = [
+    '{"cut":',
+    JSON.stringify({ type: 'item.completed', item: { id: 'r1', type: 'reasoning', text: 'thinking...' } }),
+    JSON.stringify({ type: 'item.started', item: { id: 'c1', type: 'command_execution', command: "/bin/zsh -lc 'cat docs/STYLE.md'", status: 'in_progress' } }),
+    JSON.stringify({ type: 'item.completed', item: { id: 'c1', type: 'command_execution', command: "/bin/zsh -lc 'cat docs/STYLE.md'", exit_code: 0, status: 'completed' } }),
+    JSON.stringify({ type: 'item.completed', item: { id: 'c2', type: 'command_execution', command: "/bin/zsh -lc 'npm test'", exit_code: 2, status: 'completed' } }),
+    JSON.stringify({ type: 'item.completed', item: { id: 'f1', type: 'file_change', changes: [{ path: 'src/a.ts' }, { path: 'src/b.ts' }] } }),
+    JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Updated tests\nSecond line' } }),
+    JSON.stringify({ type: 'item.started', item: { id: 'c3', type: 'command_execution', command: "/bin/zsh -lc 'sleep 5'", status: 'in_progress' } }),
+  ].join('\n')
+
+  const entries = codexLogEntries(tail, true)
+  expect(entries).toEqual([
+    [{ text: '$ cat docs/STYLE.md → exit 0', dimColor: true }],
+    [{ text: '$ npm test ', dimColor: true }, { text: '→ exit 2', color: 'red' }],
+    [{ text: '✎ src/a.ts, src/b.ts', dimColor: true }],
+    [{ text: '“Updated tests”', dimColor: true }],
+    [{ text: '$ sleep 5 → running', dimColor: true }],
+  ])
+})
+
+test('gemini log concatenates deltas per step, merges ACTIVE->DONE with exit code and formats edit/read paths', () => {
+  const tail = [
+    JSON.stringify({ event: 'init', session_id: 's1' }),
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'ACTIVE', step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: 'src/app.ts' } } } }),
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'read_file', tool_info: { name: 'read_file', parameters: { Path: 'src/app.ts' } } } }),
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'find . -maxdepth 4' } } } }),
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'find . -maxdepth 4' }, output: 'Created At: 1\nCompleted At: 2\nCommand exited with code 0.\n\nCommand output:\nok' } } }),
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 3, state: 'DONE', step_type: 'tool', tool_name: 'edit_file', tool_info: { name: 'edit_file', parameters: { Path: 'src/app.ts' } } } }),
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 4, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'Checked ' } }),
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 4, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'all files\nMore details' } }),
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 4, state: 'DONE', step_type: 'agent_response', text_delta: '' } }),
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 5, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'make check' }, output: 'Command exited with code 2.\n' } } }),
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 6, state: 'DONE', step_type: 'tool', tool_name: 'grep_search' } }),
+  ].join('\n')
+
+  expect(geminiLogEntries(tail, false)).toEqual([
+    [{ text: '· read src/app.ts', dimColor: true }],
+    [{ text: '$ find . -maxdepth 4 → exit 0', dimColor: true }],
+    [{ text: '✎ src/app.ts', dimColor: true }],
+    [{ text: '“Checked all files”', dimColor: true }],
+    [{ text: '$ make check ', dimColor: true }, { text: '→ exit 2', color: 'red' }],
+    [{ text: '· grep_search', dimColor: true }],
+  ])
+})
+
+test('kaggle and colab logs parse JSON arrays with leading commas, plain text and drop markers', () => {
+  const kaggleTail = [
+    'partial cut line}',
+    ',{"stream_name":"stdout","time":16.1,"data":"epoch 1 loss=0.5\\n"}',
+    ',{"stream_name":"stdout","time":16.2,"data":"@@KAGGLE_JOB_EXIT@@ 0\\n"}',
+    ',{"stream_name":"stderr","time":16.3,"data":"saved model\\n"}',
+    ']',
+  ].join('\n')
+  expect(kaggleLogEntries(kaggleTail, true)).toEqual([
+    [{ text: 'epoch 1 loss=0.5', dimColor: true }],
+    [{ text: 'saved model', dimColor: true }],
+  ])
+
+  const colabTail = [
+    'cut first line',
+    '@@COLAB_GPU_READY@@',
+    '[setup] installing deps',
+    'training finished',
+    '@@COLAB_GPU_EXIT@@ 0',
+    '@@COLAB_GPU_OUT@@ 4096',
+  ].join('\n')
+  expect(colabLogEntries(colabTail, true)).toEqual([
+    [{ text: '[setup] installing deps', dimColor: true }],
+    [{ text: 'training finished', dimColor: true }],
+  ])
+})
+
+test('log truncation keeps the last 12 entries, clips narrow lines and formats finished summaries', () => {
+  const events = Array.from({ length: 15 }, (_, idx) =>
+    JSON.stringify({ type: 'item.completed', item: { id: `m${idx}`, type: 'agent_message', text: `step ${idx + 1} with some extra details` } }),
+  ).join('\n')
+  const log = logFromTail(RUN, RUN.events!, events, false)
+  expect(LOG_LINES).toBe(12)
+  expect(log.lines).toHaveLength(12)
+  expect(log.earlier).toBe(3)
+  expect(log.basename).toBe('impl.md.events.jsonl')
+
+  const finished: Worker = {
+    record: { ...RUN, status: 'failed', failure: 'rate_limit', exit_code: 1, started_at: 4200, ended_at: 4290 },
+    activity: '',
+    lostAt: null,
+    resultLine: 'Limit reached',
+    log,
+  }
+  const rows = expandedLogRows(finished, 4300, 120)
+  const textRows = rows.map(row => row.map(seg => seg.text).join(''))
+  expect(textRows[0]).toBe('    “step 4 with some extra details”')
+  expect(textRows[11]).toBe('    “step 15 with some extra details”')
+  expect(textRows[12]).toBe('    … 3 earlier steps · full log: impl.md.events.jsonl')
+  expect(textRows[13]).toBe('    failed (rate_limit) · 01:30 · Limit reached')
+  expect(rows.every(row => row.every(seg => seg.dimColor === true))).toBe(true)
+
+  const narrowRows = expandedLogRows(finished, 4300, 24).map(row => row.map(seg => seg.text).join(''))
+  for (const line of narrowRows) {
+    expect(Array.from(line).length).toBeLessThanOrEqual(24)
+    expect(line.endsWith('…')).toBe(true)
+  }
+
+  expect(expandedLogRows(worker({}), 4300, 80).map(row => row.map(s => s.text).join(''))).toEqual([
+    '    no log yet',
+  ])
+  expect(expandedLogRows(worker({ engine: 'kaggle', out: undefined }), 4300, 80).map(row => row.map(s => s.text).join(''))).toEqual([
+    '    waiting for output…',
+  ])
+  expect(toggleId(['a', 'b'], 'c')).toEqual(['a', 'b', 'c'])
+  expect(toggleId(['a', 'b'], 'a')).toEqual(['b'])
+  expect(pruneExpanded(['a', 'stale', 'b'], [worker({ id: 'a' }), worker({ id: 'b' })])).toEqual(['a', 'b'])
+
+  // Collapsed row formatting snapshot stays unchanged.
+  expect(workerRow(worker({ status: 'done', exit_code: 0, ended_at: 4260 }), 4260, 120, 8))
+    .toBe('  ✓ impl      low · ws  01:00   exit 0')
+})
+
+test('pane toggles rows on press, refreshes only expanded logs, supports expand-all and prunes stale ids', async ($, on) => {
+  const codexRun: RunRecord = { ...RUN, id: '20261201-120000-1001', name: 'codex-a', events: '/fixtures/codex-a.events.jsonl' }
+  const geminiRun: RunRecord = {
+    ...RUN,
+    id: '20261201-120001-1002',
+    name: 'gem-b',
+    engine: 'gemini',
+    model: 'gemini-4-hydrogen-low',
+    status: 'done',
+    exit_code: 0,
+    started_at: 4950,
+    ended_at: 4985,
+    events: '/fixtures/gem-b.events.jsonl',
+    result: '/fixtures/gem-b.result',
+  }
+  let listedRuns = [codexRun, geminiRun]
+  const statCalls: string[] = []
+  let now = 5000
+  let tick = () => {}
+  let timerReady = () => {}
+  const firstTimer = new Promise<void>(resolve => { timerReady = resolve })
+
+  on('command.register', () => ({ value: { command: 'codex-workers' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: CLAUDE_USAGE }))
+  on('clock.every', () => new Promise<{ value: undefined }>(resolve => {
+    tick = () => resolve({ value: undefined })
+    timerReady()
+  }))
+  on('clock.now', () => ({ value: now * 1000 }))
+  on('fs.list', (_, e) => {
+    if (e.path === '/Users/test/.claude/codex-queue') return { value: [] }
+    return {
+      value: listedRuns.map(run => ({ name: run.id + '.json', kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false })),
+    }
+  })
+  on('fs.stat', (_, e) => {
+    statCalls.push(e.path)
+    return { value: { kind: 'file', size: 200, mtimeMs: 0, isLink: false } }
+  })
+  on('fs.read', (_, e) => {
+    if (e.path.endsWith('/.claude-plugin/plugin.json')) return { value: JSON.stringify({ version: '0.2.13' }) }
+    if (e.path === '/Users/test/.claude/plugins/installed_plugins.json') return { value: '{}' }
+    if (e.path === codexRun.events) {
+      return {
+        value: [
+          JSON.stringify({ type: 'item.completed', item: { id: 'c1', type: 'command_execution', command: "/bin/zsh -lc 'npm test'", exit_code: 2 } }),
+          JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Tests failing' } }),
+        ].join('\n'),
+      }
+    }
+    if (e.path === geminiRun.events) {
+      return {
+        value: [
+          JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'edit_file', tool_info: { parameters: { Path: 'src/lib.ts' } } } }),
+          JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'Patched ' } }),
+          JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'DONE', step_type: 'agent_response', text_delta: 'bug' } }),
+        ].join('\n'),
+      }
+    }
+    if (e.path === geminiRun.result) return { value: 'Patched bug cleanly\nDetails' }
+    const found = listedRuns.find(run => e.path.endsWith('/' + run.id + '.json'))
+    return { value: found ? JSON.stringify(found) : '' }
+  })
+  on('fs.write', () => ({ value: undefined }))
+  on('process.run', (_, e) => {
+    if (e.argv[0] === '/usr/bin/printenv') {
+      return { value: { exitCode: 0, stdout: '/Users/test\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.panes', () => ({ value: [{ id: 'codex-workers', title: 'Codex workers', isShown: true, isFocused: false, isPlaced: true }] }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await firstTimer
+  const paneUi = await $.ui.mount({
+    plugin: 'codex-workers',
+    component: 'Pane',
+    requestId: 'codex-workers',
+    surface: 'terminal',
+    props: {
+      title: 'Codex workers', bodyColumns: 120, isFocused: false, placement: 'dock',
+      scroll: { offset: 0, bodyRows: 30 }, view: {},
+    },
+  })
+
+  // What a button shows: a worker row's Text child, or the header button's label.
+  async function buttonText(pattern: RegExp) {
+    const texts = await paneUi.findAll({ type: 'Text' })
+    const row = texts.find(item => pattern.test(item.text))
+    if (row) return row.text
+    const buttons = await paneUi.findAll({ type: 'Button' })
+    const button = buttons.find(item => pattern.test(String(item.props.label ?? '')))
+    return button ? String(button.props.label) : undefined
+  }
+
+  // The engine's own press, by the Button's key (a row's key is its run id).
+  async function press(key: string) {
+    expect(await paneUi.press({ key })).not.toBe(undefined)
+    await paneUi.redraw()
+  }
+
+  async function waitForBox(text: RegExp) {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const box = await paneUi.find({ type: 'Box', text })
+      if (box) return box.text
+      await paneUi.redraw()
+    }
+    throw new Error('Missing pane box ' + text)
+  }
+
+  tick()
+  expect(await waitForBox(/codex-a/)).toContain('▸')
+  // Finished collapsed gemini row did not read its events log.
+  expect(statCalls).toEqual([codexRun.events!])
+  expect(await paneUi.find({ type: 'Box', text: /→ exit 2/ })).toBe(undefined)
+
+  // Press codex-a to expand: glyph flips ▸ -> ▾; next poll fetches its log.
+  await press(codexRun.id)
+  expect(String(await buttonText(/codex-a/))).toMatch(/▾.*codex-a/)
+  statCalls.length = 0
+  now += 1
+  tick()
+  expect(await waitForBox(/\$ npm test → exit 2/)).toContain('$ npm test → exit 2')
+  expect((await paneUi.find({ type: 'Text', text: /^→ exit 2$/ }))?.props.color).toBe('red')
+  expect(await waitForBox(/“Tests failing”/)).toContain('“Tests failing”')
+  // Collapsed geminiRun still wasn't read.
+  expect(statCalls).toEqual([codexRun.events!])
+
+  // Press codex-a again to collapse: glyph flips ▾ -> ▸ and log hides.
+  await press(codexRun.id)
+  expect(String(await buttonText(/codex-a/))).toMatch(/▸.*codex-a/)
+  expect(await paneUi.find({ type: 'Box', text: /→ exit 2/ })).toBe(undefined)
+
+  // Expand all -> both expand and next poll loads both logs.
+  await press('expand-all')
+  expect(String(await buttonText(/collapse all/))).toContain('collapse all')
+  now += 1
+  tick()
+  expect(await waitForBox(/✎ src\/lib\.ts/)).toContain('✎ src/lib.ts')
+  expect(await waitForBox(/“Patched bug”/)).toContain('“Patched bug”')
+  expect(await waitForBox(/done · 00:35 · Patched bug cleanly/)).toContain('done · 00:35 · Patched bug cleanly')
+
+  // Collapse all -> both collapse.
+  await press('expand-all')
+  expect(String(await buttonText(/expand all/))).toContain('expand all')
+  expect(await paneUi.find({ type: 'Box', text: /✎ src\/lib\.ts/ })).toBe(undefined)
+
+  // Expand both, remove geminiRun from disk, poll -> stale id is pruned so reappearing stays collapsed.
+  await press('expand-all')
+  listedRuns = [codexRun]
+  now += 1
+  tick()
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if (!(await paneUi.find({ type: 'Box', text: /gem-b/ }))) break
+    await paneUi.redraw()
+  }
+  expect(await paneUi.find({ type: 'Box', text: /gem-b/ })).toBe(undefined)
+  listedRuns = [codexRun, geminiRun]
+  now += 1
+  tick()
+  expect(await waitForBox(/gem-b/)).toContain('▸')
+  expect(String(await buttonText(/codex-a/))).toMatch(/▾/)
+  expect(String(await buttonText(/gem-b/))).toMatch(/▸/)
+
+  await paneUi.unmount()
 })
