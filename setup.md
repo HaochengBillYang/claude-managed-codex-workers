@@ -17,7 +17,8 @@ Last updated: 2026-11-21. Source of truth if a chat is lost or compacted.
 | Permission allow rules for the four scripts (usage, run, Claude budget, Claude fallback budget) | `~/.claude/settings.json`. Added by the user or by `install.sh`; Claude may not edit its own permissions. |
 | Worker visualizer plugin | `codex-workers`, installed at user scope from this repo's marketplace. Source: `plugins/codex-workers/`. |
 | Colab lane (text-only, experimental) | `~/.claude/skills/codex/scripts/colab-llm.sh` — batch Ollama (`qwen3:14b`) on free Colab T4 for bulk text (summaries, first drafts, rewording, classification) reviewed by Claude; NOT for checks or verdicts (qwen3:14b caught 0/3 glossary violations without thinking, 2/3 with thinking); never send private/NDA material; ~3 min first-run setup (install + pull). |
-| Colab GPU runner | `~/.claude/skills/codex/scripts/colab-gpu.sh` — runs any Python GPU/TPU/compute job on Colab (default T4; `--in`, `--out`, `--pip`, `--timeout`), sharing `colab-common.sh` (900 s allocation watchdog, retries, own-session stop); workers write the script + local CPU smoke test and Claude launches Colab; never send private/NDA material. |
+| Colab GPU runner | `~/.claude/skills/codex/scripts/colab-gpu.sh` — fallback/quick-run Python GPU/TPU/compute runner on Colab (default T4; `--in`, `--out`, `--pip`, `--timeout`), sharing `colab-common.sh` (900 s allocation watchdog, retries, own-session stop); workers write the script + local CPU smoke test and Claude launches Colab; never send private/NDA material. |
+| Kaggle GPU runner | `~/.claude/skills/codex/scripts/kaggle-gpu.sh` + `kaggle-usage.sh` — primary batch GPU runner on Kaggle (2× T4, ~30 GPU h/week; `--in` up to 20 MB, `--dataset`, `--out`, `--pip`, `--no-internet`, `--timeout`); always private and deleted after each run; token stays in macOS keychain; personal/non-commercial use only, never Rivian or private/NDA data. |
 | Claude memory | `~/.claude/projects/<project-key>/memory/` (`codex-delegation.md`, `github-account.md`) |
 | GitHub | https://github.com/HaochengBillYang |
 
@@ -84,3 +85,18 @@ Codex writes rate limits into every session log (`~/.codex/sessions/**/*.jsonl`,
 - `gemini-usage.sh` (live from `agy /usage`) and `gemini-run.sh` mirror the Codex scripts. `gemini-run.sh` retries once on a stall or an agy auth failure (core: `gemini-run-once.sh`; 5-min awake-silence watchdog). `--engine auto` picks the engine with more 5h headroom (on by default since Gemini passed its gates on 2026-12-01; `GEMINI_AUTO=0` keeps it Codex-only). GUI stays Codex-only.
 - Gates before going live: unit tests and the rate-limiter smoke test (passed 2026-12-01: 22/22 against Codex's suite, 7 of 8 planted bugs caught), then, after install, the live Gemini section of `tests/e2e.sh` and a demo batch through the queue.
 - **Handoff on limit:** a queued worker that stops at its usage limit is continued automatically on the other engine (Gemini first for Codex work), from a continuation brief built by `handoff-brief.sh`. It applies only to recent (6 h) queue-started runs. Direct launches by other sessions are only reported. Set `CODEX_HANDOFF=0` to turn it off.
+
+## Kaggle GPU lane
+Setup steps (personal/non-commercial use only — never Rivian or private/NDA data):
+1. Create a Kaggle account and verify the phone number.
+2. Open `kaggle.com/settings/api` and generate an API token.
+3. In Terminal.app, store it in the macOS keychain (never in a file):
+   ```bash
+   security add-generic-password -a "$USER" -s kaggle-api-token -w
+   ```
+   and paste the token at the prompt.
+4. Install the Kaggle CLI:
+   ```bash
+   uv tool install --python 3.12 --with six kaggle
+   ```
+   (`kaggle` 2.2.5 is missing its `six` dependency, so `--with six` is required.)

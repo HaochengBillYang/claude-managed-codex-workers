@@ -48,6 +48,7 @@ Codex   5h █░░░░░░░░░    9%  resets 23:10       wk ██░
 | `skills/codex/scripts/handoff-brief.sh` | Builds the continuation brief used when a worker stops at its usage limit (`codex-queue.sh handoff`; runs automatically in `drain`) |
 | `skills/codex/scripts/colab-llm.sh` | Experimental text-only Colab T4 + Ollama (`qwen3:14b`) batch runner for bulk text (summaries, first drafts, rewording, classification) reviewed by Claude; NOT for checks or verdicts (0/3 glossary violations caught without thinking, 2/3 with thinking); never send private/NDA material; ~3 min first-run setup |
 | `skills/codex/scripts/colab-gpu.sh` | General Colab GPU/TPU Python runner (`--gpu`, `--tpu`, `--cpu`, `--in`, `--out`, `--pip`, `--timeout`) using `colab-common.sh` (900 s allocation watchdog + retries); runs heavy numeric/CUDA/ML jobs off the Mac; never send private/NDA material |
+| `skills/codex/scripts/kaggle-gpu.sh`, `kaggle-usage.sh` | Primary batch GPU runner on Kaggle (2× T4, ~30 GPU h/week) + quota checker (`--gpu T4`, `--cpu`, `--in`, `--dataset`, `--out`, `--pip`, `--no-internet`, `--timeout`); private kernels deleted after each run, keychain-only token; personal/non-commercial use only |
 | `docs/codex-workers-design.md` | Design of the worker visualizer |
 | `DESIGN.md`, `lib/`, `test/` | Smoke-test project (token-bucket rate limiter) built by two Codex workers |
 

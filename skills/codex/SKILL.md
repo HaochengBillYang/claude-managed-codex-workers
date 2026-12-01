@@ -73,11 +73,19 @@ A third, text-only worker lane (`scripts/colab-llm.sh [--model TAG] [--think] [-
 - **Instruction-following is weak:** in the live run it translated terms it was told to keep and answered "Mixed" to a positive/negative/neutral question. Validate its output (allowed labels, term lists) before using it.
 - **Not wired into the queue or `auto`:** call it directly.
 
-### Colab GPU runner
-**Standing rule:** work that needs a GPU/TPU or heavy numeric compute (CUDA, training, model inference, big matrix work) never runs locally on this Mac (no CUDA GPU) — run it on Colab via `scripts/colab-gpu.sh [--gpu T4|L4|A100|H100|G4 | --tpu V5E1|V6E1 | --cpu] [--in PATH]... [--out DIR] [--pip "pkg1 pkg2"] [--timeout SECONDS] <script.py> [script args...]`.
-- **Split of work:** workers (Codex/Gemini) write the job script plus a tiny CPU smoke test that runs locally; Claude launches the real run on Colab, since workers run sandboxed without the owner's Colab login.
-- **Free tier & limits:** T4 GPU (16 GB, ~65 TFLOPS fp16, 320 GB/s) is the default; V5E1 TPU is listed as eligible on free tier, though allocation was not obtainable in a live attempt. Setup takes ~1–4 min per run, sessions are capped at ~12 h, and never send private or NDA material.
-- **I/O & reliability:** `--in` paths are archived and extracted to `$JOB_IN` (`/content/job/in`); outputs written to `$JOB_OUT` (`/content/job/out`) are downloaded to `--out` (default `<script dir>/<script name>.colab-out/`), with the remote output saved as `<out>/colab.log`. Allocation uses a 900 s per-attempt watchdog (`COLAB_ALLOC_TIMEOUT`) with 3 retries (`no_gpu` if still refused) and stops only its own named session (`colab-gpu-<pid>`).
+### GPU runners (Kaggle first, Colab fallback)
+**Standing rule:** work that needs a GPU/TPU or heavy numeric compute (CUDA, training, model inference, big matrix work) never runs locally on this Mac (no CUDA GPU).
+- **Split of work:** workers (Codex/Gemini) write the job script plus a tiny CPU smoke test that runs locally; Claude launches the real cloud GPU run, since workers run sandboxed without the owner's credentials.
+- **Kaggle first for batch GPU jobs:** use `scripts/kaggle-gpu.sh [--gpu T4 | --cpu] [--in PATH]... [--dataset OWNER/SLUG]... [--out DIR] [--pip "pkgs"] [--internet | --no-internet] [--timeout SECONDS] <script.py> [script args...]` (~30 GPU h/week quota, 2× T4, no session housekeeping). Check quota first via `scripts/kaggle-usage.sh` (`≥ 3 h` OK, `< 3 h` THROTTLE, `< 0.5 h` BLOCKED, unreachable/unauthenticated UNKNOWN).
+- **Kaggle rules & I/O:**
+  - Personal/non-commercial use only — never employer (Rivian) work; never send private or NDA data.
+  - Kernels are always `is_private: true` (refuse otherwise) and deleted after each run (`cc-job-*` only; never touch other kernels).
+  - The API token stays in the macOS keychain (`kaggle-api-token`), passed only via `KAGGLE_API_TOKEN` in the `kaggle` CLI env — never written to disk, run records, logs, or the pushed kernel.
+  - No servers or tunnels.
+  - `--in` paths are tarred and base64-embedded into the entry script (20 MB limit; use `--dataset OWNER/SLUG` for larger inputs, passed to the job via `$JOB_DATASETS`); inputs extract to `$JOB_IN` (`/kaggle/tmp/job/in`), outputs go to `$JOB_OUT` (`/kaggle/working/out`) → `--out` (default `<script dir>/<name>.kaggle-out/`) with `<out>/kaggle.log`. `P100` is retired and `--tpu` is rejected (`kaggle-cli` #1197).
+- **Colab fallback (and quick runs < ~5 min):** use `scripts/colab-gpu.sh [--gpu T4|L4|A100|H100|G4 | --tpu V5E1|V6E1 | --cpu] [--in PATH]... [--out DIR] [--pip "pkg1 pkg2"] [--timeout SECONDS] <script.py> [script args...]` when Kaggle is blocked/throttled or for short runs under ~5 min where Kaggle's queue and container startup overhead isn't worth it.
+  - **Free tier & limits:** T4 GPU (16 GB, ~65 TFLOPS fp16, 320 GB/s) is the default; V5E1 TPU is listed as eligible on free tier, though allocation was not obtainable in a live attempt. Setup takes ~1–4 min per run, sessions are capped at ~12 h, and never send private or NDA material.
+  - **I/O & reliability:** `--in` paths are archived and extracted to `$JOB_IN` (`/content/job/in`); outputs written to `$JOB_OUT` (`/content/job/out`) are downloaded to `--out` (default `<script dir>/<script name>.colab-out/`), with the remote output saved as `<out>/colab.log`. Allocation uses a 900 s per-attempt watchdog (`COLAB_ALLOC_TIMEOUT`) with 3 retries (`no_gpu` if still refused) and stops only its own named session (`colab-gpu-<pid>`).
 
 ## 2. Pick effort
 
