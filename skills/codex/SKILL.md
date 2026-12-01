@@ -43,6 +43,20 @@ The owner (on Claude Max) approved Claude writer subagents, capped at **20 point
 - **After it finishes:** run `claude-budget.sh settle <label>`. This records the delta since the reservation, per window, floored at 0. If a window reset meanwhile, the post-reset value counts. `claude-budget.sh status` shows the spend, the remaining budget and any open reservations.
 - **Deltas are conservative:** they include everything the account did meanwhile, including this PM session and parallel writers. Settle every reservation, even after a failure. An open reservation is not counted until settled.
 
+### Gemini lane (second engine)
+The owner's Google AI Pro (a free year, trial-tier entitlement: Gemini 4 Hydrogen only) runs through Antigravity CLI `agy` (`~/.local/bin/agy`, signed in once in Terminal.app; the login needs a real TTY).
+- **Budget:** `scripts/gemini-usage.sh` gives the same output and STATUS rules as codex-usage.sh, read live from `agy /usage` (a 5h window plus a weekly window, no banked resets).
+- **Run:** `scripts/gemini-run.sh <low|medium|high|xhigh> <read-only|workspace-write> <workdir> <brief>`, with the same records, events file, `.result` and pane as codex-run. Model `gemini-4-hydrogen-<effort>`.
+- **Sandbox:** `--sandbox` blocks writes outside the workdir. Shell commands are allowed per run. Gemini read-only only blocks file-edit tools, so it's weaker than Codex read-only. Never give it a workdir you must protect.
+- **Use it for:** overflow when Codex is THROTTLE/SQUEEZE/BLOCKED (queue `--engine auto`, or `--engine gemini`), cheap mechanical and doc work, and zh-CN translation second opinions. **GUI/computer use stays Codex-only** (owner, 2026-12-01).
+- **Quality (gate 2, 2026-12-01):**
+  - Implementation passed Codex's full rate-limiter suite (22/22).
+  - Its tests caught 7 of 8 planted bugs; it missed the missing-mutex bug.
+  - So review Gemini's tests with extra care, and always plant bugs.
+  - A medium coding task cost about 4% of the 5h window.
+- **Failure "denied":** agy reports SUCCESS with denied_actions when headless permissions refused a tool. The runner records that as failed `denied` and exits nonzero.
+- **Data scope:** the owner allows Gemini everything Claude sees.
+
 ## 2. Pick effort
 
 - `low`: single-file or mechanical changes, writing tests for existing code, running test suites, renames, boilerplate, simple GUI steps.

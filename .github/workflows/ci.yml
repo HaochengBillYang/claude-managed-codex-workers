@@ -45,6 +45,10 @@ jobs:
         run: bash tests/test_install.sh
       - name: Test the Claude budget
         run: bash tests/test_claude_budget.sh
+      - name: Test the Gemini run wrapper
+        run: bash tests/test_gemini_run.sh
+      - name: Test the Gemini usage check
+        run: bash tests/test_gemini_usage.sh
       - uses: actions/setup-node@v4
         with:
           node-version: '24'

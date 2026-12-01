@@ -17,6 +17,7 @@ const TITLE = 'Codex workers'
 // Resolved from $HOME at session.start so the mod works on any machine.
 let RUNS_DIR = ''
 let USAGE_SCRIPT = ''
+let GEMINI_USAGE_SCRIPT = ''
 const RUN_FILE = /^\d{8}-\d{6}-\d+\.json$/
 const TAIL_BYTES = 64 * 1024
 const PANE_WINDOW = 30 * 60
@@ -39,6 +40,8 @@ const runs = atom({ plugin: 'codex-workers', key: 'runs' } as const,
   { now: 0, workers: [] }, { shape: 'runs-1' })
 const usage = atom({ plugin: 'codex-workers', key: 'usage' } as const,
   UNKNOWN_USAGE, { shape: 'usage-2' })
+const geminiUsage = atom({ plugin: 'codex-workers', key: 'geminiUsage' } as const,
+  null as CodexUsage | null, { shape: 'gemini-usage-1' })
 const claudeUsage = atom({ plugin: 'codex-workers', key: 'claudeUsage' } as const,
   { fiveHour: null, weekly: null, contextPercent: null, costUsd: null }, { shape: 'claude-usage-1' })
 const seenIds = atom({ plugin: 'codex-workers', key: 'seenIds' } as const,
@@ -57,10 +60,10 @@ async function openPane($: EngineInterface) {
 }
 
 async function readRenderState($: EngineInterface) {
-  const [{ workers, now }, codex, claude, versionDrift, { queued }] = await Promise.all([
-    read($, runs), read($, usage), read($, claudeUsage), read($, drift), read($, queue),
+  const [{ workers, now }, codex, gemini, claude, versionDrift, { queued }] = await Promise.all([
+    read($, runs), read($, usage), read($, geminiUsage), read($, claudeUsage), read($, drift), read($, queue),
   ])
-  return { workers, now, codex, claude, versionDrift, queued }
+  return { workers, now, codex, gemini, claude, versionDrift, queued }
 }
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -125,7 +128,7 @@ export async function detectDrift(
 export function parseRun(text: string, id: string): RunRecord | undefined {
   const run = json(text)
   if (!run || run.id !== id) return undefined
-  const { name, batch, effort, model, sandbox, pid, status, started_at, ended_at,
+  const { name, batch, engine, effort, model, sandbox, pid, status, started_at, ended_at,
     exit_code, events, result } = run
   if (typeof name !== 'string' || typeof batch !== 'string'
     || (effort !== 'low' && effort !== 'medium' && effort !== 'high')
@@ -139,55 +142,76 @@ export function parseRun(text: string, id: string): RunRecord | undefined {
     || typeof result !== 'string' || !result.startsWith('/')) return undefined
   return {
     id, name, batch, effort,
+    ...(engine === 'codex' || engine === 'gemini' ? { engine } : {}),
     // Older records have no model; keep them and simply omit it.
     ...(typeof model === 'string' && model ? { model } : {}),
     sandbox, pid, status, started_at, ended_at, exit_code, events, result,
   }
 }
 
-/** Compact model label for the pane: "gpt-6.2-astra" -> "astra"; other ids stay whole. */
+/** Compact model label for the pane: "gpt-6.2-astra" -> "astra", "gemini-4-hydrogen-low" -> "hyd-low". */
 export function shortModel(model: string): string {
-  return /^gpt-6\.2-./.test(model) ? model.slice('gpt-6.2-'.length) : model
+  if (/^gpt-6\.2-./.test(model)) return model.slice('gpt-6.2-'.length)
+  if (/^gemini-4-hydrogen-./.test(model)) return 'hyd-' + model.slice('gemini-4-hydrogen-'.length)
+  return model
 }
 
 function firstLine(text: string): string {
   return text.split(/\r?\n/, 1)[0]?.trim() ?? ''
 }
 
+function codexActivity(event: Record<string, unknown>): string | undefined {
+  if (event.type !== 'item.started' && event.type !== 'item.updated'
+    && event.type !== 'item.completed') return undefined
+  const item = object(event.item)
+  if (!item || typeof item.type !== 'string' || !item.type) return undefined
+
+  switch (item.type) {
+    case 'command_execution': {
+      if (typeof item.command !== 'string') return undefined
+      const command = item.command.trim().replace(/^\/bin\/zsh -lc\s+/, '')
+        .replace(/^(['"])([\s\S]*)\1$/, '$2')
+      return command ? '$ ' + command.replace(/\s*\r?\n\s*/g, ' ') : undefined
+    }
+    case 'agent_message': {
+      const line = typeof item.text === 'string' ? firstLine(item.text) : ''
+      return line || undefined
+    }
+    case 'file_change': {
+      const paths = Array.isArray(item.changes) ? item.changes.flatMap(change => {
+        const path = object(change)?.path
+        return typeof path === 'string' && path ? [path] : []
+      }) : []
+      return paths.length ? 'edit ' + paths.join(', ') : 'file_change'
+    }
+    case 'reasoning':
+      return 'thinking…'
+    default:
+      return item.type
+  }
+}
+
+function geminiActivity(event: Record<string, unknown>): string | undefined {
+  if (event.event !== 'step_update') return undefined
+  const step = object(event.step_update)
+  if (!step || typeof step.step_type !== 'string') return undefined
+  if (step.step_type === 'tool') {
+    return typeof step.tool_name === 'string' && step.tool_name ? 'tool ' + step.tool_name : undefined
+  }
+  if (step.step_type === 'agent_response') {
+    const line = typeof step.text_delta === 'string' ? firstLine(step.text_delta) : ''
+    return line || undefined
+  }
+  return undefined
+}
+
 export function activityFromEvents(tail: string, cutAtStart = false): string | undefined {
   const lines = tail.split('\n')
   for (let index = lines.length - 1; index >= Number(cutAtStart); index -= 1) {
     const event = json(lines[index] ?? '')
-    if (!event || (event.type !== 'item.started' && event.type !== 'item.updated'
-      && event.type !== 'item.completed')) continue
-    const item = object(event.item)
-    if (!item || typeof item.type !== 'string' || !item.type) continue
-
-    switch (item.type) {
-      case 'command_execution': {
-        if (typeof item.command !== 'string') break
-        const command = item.command.trim().replace(/^\/bin\/zsh -lc\s+/, '')
-          .replace(/^(['"])([\s\S]*)\1$/, '$2')
-        if (command) return '$ ' + command.replace(/\s*\r?\n\s*/g, ' ')
-        break
-      }
-      case 'agent_message': {
-        const line = typeof item.text === 'string' ? firstLine(item.text) : ''
-        if (line) return line
-        break
-      }
-      case 'file_change': {
-        const paths = Array.isArray(item.changes) ? item.changes.flatMap(change => {
-          const path = object(change)?.path
-          return typeof path === 'string' && path ? [path] : []
-        }) : []
-        return paths.length ? 'edit ' + paths.join(', ') : 'file_change'
-      }
-      case 'reasoning':
-        return 'thinking…'
-      default:
-        return item.type
-    }
+    if (!event) continue
+    const activity = codexActivity(event) ?? geminiActivity(event)
+    if (activity) return activity
   }
   return undefined
 }
@@ -451,7 +475,7 @@ function clipRow(segments: Segment[], columns: number): Segment[] {
 
 export function layoutBand(
   workers: Worker[], now: number, claude: ClaudeUsage, codex: CodexUsage, columns: number,
-  versionDrift: VersionDrift | null = null, queued = 0,
+  versionDrift: VersionDrift | null = null, queued = 0, gemini: CodexUsage | null = null,
 ): Segment[] {
   const counts = bandCounts(workers, now)
   const labels = Object.entries(counts).filter(([, count]) => count > 0)
@@ -475,21 +499,34 @@ export function layoutBand(
     codexFiveHour, { text: ' · wk ' }, codexWeekly,
     ...(resets.length ? [{ text: ' · ' }, ...resets] : []),
   ]
+  const geminiTail: Segment[] = gemini ? [
+    { text: ' │ ' }, { text: 'Gemini', color: statusColor(gemini.status) },
+    { text: ' 5h ' }, percentage(gemini.fiveHour?.percent ?? null),
+    { text: ' · wk ' }, percentage(gemini.weekly?.percent ?? null),
+  ] : []
   const hint = { text: ' │ /codex-workers' }
   const notice: Segment[] = versionDrift ? [{ text: ' │ update ready: /reload-plugins', color: 'yellow' }] : []
   const full = [...claudeHead, ...(hasClaudeWindows ? [{ text: ' ·' }, ...context] : []), ...codexTail]
-  const wide = [...full, hint, ...notice]
+  const wide = [...full, ...geminiTail, hint, ...notice]
   if (queued > 0) {
-    const withQueue = [...full, { text: ' · ⧗' + queued }, hint, ...notice]
+    const withQueue = [...full, { text: ' · ⧗' + queued }, ...geminiTail, hint, ...notice]
     if (rowWidth(withQueue) <= columns) return withQueue
   }
   if (rowWidth(wide) <= columns) return wide
   if (versionDrift) {
-    const withContext = [...full, ...notice]
+    const withContext = [...full, ...geminiTail, ...notice]
     if (rowWidth(withContext) <= columns) return withContext
+    if (geminiTail.length) {
+      const withoutContext = [...claudeHead, ...codexTail, ...geminiTail, ...notice]
+      if (rowWidth(withoutContext) <= columns) return withoutContext
+    }
   } else {
-    const withoutContext = [...claudeHead, ...codexTail, hint]
-    if (rowWidth(withoutContext) <= columns) return withoutContext
+    if (geminiTail.length) {
+      const withoutContext = [...claudeHead, ...codexTail, ...geminiTail, hint]
+      if (rowWidth(withoutContext) <= columns) return withoutContext
+    }
+    const withoutGemini = [...claudeHead, ...codexTail, hint]
+    if (rowWidth(withoutGemini) <= columns) return withoutGemini
   }
   const withoutHint = [...claudeHead, ...codexTail, ...notice]
   if (rowWidth(withoutHint) <= columns) return withoutHint
@@ -659,6 +696,7 @@ export const register: Register = on => {
     if (home) {
       RUNS_DIR = home + '/.claude/codex-runs'
       USAGE_SCRIPT = home + '/.claude/skills/codex/scripts/codex-usage.sh'
+      GEMINI_USAGE_SCRIPT = home + '/.claude/skills/codex/scripts/gemini-usage.sh'
       usageFile = usageFileState(home + '/.claude/claude-usage.json')
     }
     const manifest = await readJson(path => $.fs.read(path), $.plugin.root + '/.claude-plugin/plugin.json')
@@ -683,10 +721,17 @@ export const register: Register = on => {
       pendingUsage = false
       lastUsage = now
       try {
-        const snapshot = await $.process.run([USAGE_SCRIPT], { timeoutMs: 5000 })
-          .then(result => parseUsage(result.stdout), () => UNKNOWN_USAGE)
+        const [snapshot, geminiSnapshot] = await Promise.all([
+          $.process.run([USAGE_SCRIPT], { timeoutMs: 5000 })
+            .then(result => parseUsage(result.stdout), () => UNKNOWN_USAGE),
+          GEMINI_USAGE_SCRIPT
+            ? $.process.run([GEMINI_USAGE_SCRIPT], { timeoutMs: 5000 })
+                .then(result => result.stdout.trim() ? parseUsage(result.stdout) : null, () => null)
+            : Promise.resolve(null),
+        ])
         await notifyUsage($, snapshot, queued)
         await update($, usage, () => snapshot)
+        await update($, geminiUsage, () => geminiSnapshot)
       } catch {
         pendingUsage = true
       } finally {
@@ -777,7 +822,7 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
-    const [{ workers, now, codex, claude, versionDrift, queued }, nowMs] = await Promise.all([
+    const [{ workers, now, codex, gemini, claude, versionDrift, queued }, nowMs] = await Promise.all([
       readRenderState($), $.clock.now(),
     ])
     const groups = groupWorkers(workers, now)
@@ -788,12 +833,16 @@ export const register: Register = on => {
     const claudeWindows = ([['5h', claude.fiveHour], ['wk', claude.weekly]] as const).map(([label, window]) => ({
       label, percent: window?.percent ?? null, reset: formatClaudeReset(window?.resetsAt ?? null, nowMs),
     }))
-    const codexWindows = ([['5h', codex.fiveHour], ['wk', codex.weekly]] as const).map(([label, window]) => ({
-      label, percent: window?.percent ?? null, reset: codexReset(label, window?.resets ?? ''),
-    }))
+    const usageWindows = (snapshot: CodexUsage) =>
+      ([['5h', snapshot.fiveHour], ['wk', snapshot.weekly]] as const).map(([label, window]) => ({
+        label, percent: window?.percent ?? null, reset: codexReset(label, window?.resets ?? ''),
+      }))
     const footer = [
       ...footerRows('Claude', claudeWindows, [{ text: 'ctx ' }, percentage(claude.contextPercent)], columns),
-      ...footerRows('Codex', codexWindows, [{ text: codex.status, color: statusColor(codex.status) }], columns),
+      ...footerRows('Codex', usageWindows(codex), [{ text: codex.status, color: statusColor(codex.status) }], columns),
+      ...(gemini
+        ? footerRows('Gemini', usageWindows(gemini), [{ text: gemini.status, color: statusColor(gemini.status) }], columns)
+        : []),
     ]
     const resets = codex.resets
     if (resets && resets.count > 0) {
@@ -852,8 +901,8 @@ export const register: Register = on => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
     const { Box, Text } = $.ui.resolve(e)
-    const { workers, now, codex, claude, versionDrift, queued } = await readRenderState($)
-    const row = layoutBand(workers, now, claude, codex, e.props.bodyColumns, versionDrift, queued)
+    const { workers, now, codex, gemini, claude, versionDrift, queued } = await readRenderState($)
+    const row = layoutBand(workers, now, claude, codex, e.props.bodyColumns, versionDrift, queued, gemini)
     return (
       <Box flexDirection="row">
         {renderSegments(Text, row)}

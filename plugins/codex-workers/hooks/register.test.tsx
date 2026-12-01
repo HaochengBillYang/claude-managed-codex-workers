@@ -76,6 +76,22 @@ test('activity formats messages, edits, reasoning and arbitrary item types', () 
   expect(activityFromEvents(event({ type: 'command_execution', command: "printf 'hello'" }))).toBe("$ printf 'hello'")
 })
 
+test('activity extracts Gemini tool and agent_response events and ignores result', () => {
+  const tool = JSON.stringify({
+    event: 'step_update',
+    step_update: { step_type: 'tool', tool_name: 'read_file', tool_info: { parameters: { path: 'a.ts' } } },
+  })
+  const response = JSON.stringify({
+    event: 'step_update',
+    step_update: { step_type: 'agent_response', text_delta: 'Checked types\nMore details' },
+  })
+  const result = JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'Done' } })
+  expect(activityFromEvents(tool)).toBe('tool read_file')
+  expect(activityFromEvents(response)).toBe('Checked types')
+  expect(activityFromEvents([tool, result].join('\n'))).toBe('tool read_file')
+  expect(activityFromEvents(result)).toBe(undefined)
+})
+
 test('elapsed clocks pad mm:ss, add hours as needed and clamp negative differences', () => {
   expect(formatElapsed(100, 183.99)).toBe('01:23')
   expect(formatElapsed(100, 3699)).toBe('59:59')
@@ -180,6 +196,43 @@ test('usage thresholds color every percentage and the Codex status label', () =>
   expect(colored(layoutBand([], 5000, claude, { ...codex, status: 'BLOCKED' }, 35))).toEqual([
     ['70%', 'yellow'], ['X', 'red'], ['90%', 'red'], ['89%', 'yellow'],
   ])
+})
+
+test('the band adds Gemini after Codex and drops it right after ctx before the hint', () => {
+  const claude = extractClaudeUsage(CLAUDE_USAGE)
+  const codex = parseUsage('5-hour window: 17% used, resets 23:10\nWeekly window: 17% used, resets Tue 14:49\nSTATUS=OK')
+  const gemini = parseUsage([
+    'Gemini usage (live)',
+    '  5-hour window: 4% used, resets Wed Dec 02 06:49',
+    '  Weekly window: 2% used (15% of week elapsed), resets Tue Dec 08 01:49',
+    'STATUS=OK',
+  ].join('\n'))
+  expect(gemini.resets).toBe(null)
+  expect(gemini.fiveHour).toEqual({ percent: 4, resets: 'Wed Dec 02 06:49' })
+  expect(gemini.weekly).toEqual({ percent: 2, resets: 'Tue Dec 08 01:49' })
+
+  const layout = (columns: number, g = gemini as typeof gemini | null) =>
+    layoutBand([], 5000, claude, codex, columns, null, 0, g).map(segment => segment.text).join('')
+
+  const wide = 'Claude 5h 23% · wk 41% · ctx 38% │ Codex idle · 5h 17% · wk 17% │ Gemini 5h 4% · wk 2% │ /codex-workers'
+  const noCtx = 'Claude 5h 23% · wk 41% │ Codex idle · 5h 17% · wk 17% │ Gemini 5h 4% · wk 2% │ /codex-workers'
+  const noGemini = 'Claude 5h 23% · wk 41% │ Codex idle · 5h 17% · wk 17% │ /codex-workers'
+  const noHint = 'Claude 5h 23% · wk 41% │ Codex idle · 5h 17% · wk 17%'
+  const compact = 'C 23%/41% │ X idle 17%/17%'
+
+  expect(layout(160, gemini)).toBe(wide)
+  expect(layout(wide.length, gemini)).toBe(wide)
+  expect(layout(wide.length - 1, gemini)).toBe(noCtx)
+  expect(layout(noCtx.length - 1, gemini)).toBe(noGemini)
+  expect(layout(80, gemini)).toBe(noGemini)
+  expect(layout(noGemini.length - 1, gemini)).toBe(noHint)
+  expect(layout(noHint.length - 1, gemini)).toBe(compact)
+
+  const warnGemini = parseUsage('5-hour window: 72% used, resets 06:49\nWeekly window: 91% used, resets Tue 01:49\nSTATUS=THROTTLE')
+  const colored = layoutBand([], 5000, claude, codex, 160, null, 0, warnGemini)
+    .filter(segment => segment.color)
+    .map(({ text, color }) => [text, color])
+  expect(colored).toEqual([['Gemini', 'yellow'], ['72%', 'yellow'], ['91%', 'red']])
 })
 
 test('Claude usage extracts the supported windows, context and USD cost', () => {
@@ -298,7 +351,14 @@ test('high-effort records show their model compactly; records without a model st
 
   expect(shortModel('gpt-6.2-sol')).toBe('sol')
   expect(shortModel('gpt-6.2-')).toBe('gpt-6.2-')
+  expect(shortModel('gemini-4-hydrogen-low')).toBe('hyd-low')
+  expect(shortModel('gemini-4-hydrogen-medium')).toBe('hyd-medium')
+  expect(shortModel('gemini-4-hydrogen-')).toBe('gemini-4-hydrogen-')
   expect(shortModel('o5-mini')).toBe('o5-mini')
+  const gem = parseRun(JSON.stringify({ ...RUN, engine: 'gemini', model: 'gemini-4-hydrogen-low' }), RUN.id)
+  expect(gem).toEqual({ ...RUN, engine: 'gemini', model: 'gemini-4-hydrogen-low' })
+  const gemRow = workerRow({ record: gem!, activity: 'tool read_file', lostAt: null, resultLine: '' }, 4260, 120, 8)
+  expect(gemRow).toMatch(/impl\s+low · hyd-low · ws\s+01:00\s+tool read_file/)
   expect(parseRun(JSON.stringify({ ...RUN, effort: 'max' }), RUN.id)).toBe(undefined)
   expect(parseRun(JSON.stringify({ ...RUN, model: 42 }), RUN.id)).toEqual(RUN)
 })
@@ -410,6 +470,14 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   let isOpen = false
   let opens = 0
   let usageCalls = 0
+  let geminiUsageCalls = 0
+  let geminiInstalled = false
+  let geminiStdout = [
+    'Gemini usage (live)',
+    '  5-hour window: 4% used, resets Wed Dec 02 06:49',
+    '  Weekly window: 2% used (15% of week elapsed), resets Tue Dec 08 01:49',
+    'STATUS=OK',
+  ].join('\n')
   let claudeUsageCalls = 0
   let measured = 0
   let claudeSnapshot = CLAUDE_USAGE
@@ -510,6 +578,10 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
     if (isKill) {
       expect(e.argv.slice(1)).toEqual(['-0', '4242'])
       pidChecks += 1
+    } else if (e.argv[0]?.endsWith('/gemini-usage.sh')) {
+      geminiUsageCalls += 1
+      if (!geminiInstalled) throw new Error('ENOENT: no such file')
+      return { value: { exitCode: 0, stdout: geminiStdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     } else {
       expect(e.argv[0]?.endsWith('/codex-usage.sh')).toBe(true)
       usageCalls += 1
@@ -743,6 +815,39 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   await restartedTimer
   await advance('STATUS=OK RESETS=4 ADVICE=REDEEM_RECOMMENDED', /↺4 banked resets/)
   expect(toasts).toEqual(expectedToasts)
+
+  // Missing gemini-usage.sh renders nothing Gemini-related.
+  expect(geminiUsageCalls).toBeGreaterThan(0)
+  expect(await paneUi.find({ type: 'Box', text: /^Gemini/ })).toBe(undefined)
+  expect(await bandText()).not.toContain('Gemini')
+
+  // When gemini-usage.sh is installed, the footer aligns 3 rows and the band adds Gemini.
+  geminiInstalled = true
+  now += 30
+  tick()
+  const geminiRow = await waitForRow(/^Gemini/)
+  const geminiFullRow = (await paneUi.find({ type: 'Box', text: /^Gemini {2}5h/ }))?.text ?? ''
+  expect(geminiRow).toBe('Gemini  ')
+  expect(geminiFullRow).toBe('Gemini  5h ░░░░░░░░░░    4%  resets 06:49       wk ░░░░░░░░░░    2%  resets Tue 01:49   OK')
+  const claudeRowNow = (await paneUi.find({ type: 'Box', text: /^Claude {2}5h/ }))?.text ?? ''
+  const codexRowNow = (await paneUi.find({ type: 'Box', text: /^Codex {3}5h/ }))?.text ?? ''
+  for (const row of [codexRowNow, geminiFullRow]) {
+    expect(row.indexOf('5h')).toBe(claudeRowNow.indexOf('5h'))
+    expect(row.indexOf('wk')).toBe(claudeRowNow.indexOf('wk'))
+    expect(row.indexOf('%')).toBe(claudeRowNow.indexOf('%'))
+    expect(row.lastIndexOf('%')).toBe(claudeRowNow.indexOf('%', claudeRowNow.indexOf('wk')))
+  }
+  await paneUi.redraw({ ...pane.props, bodyColumns: 60 })
+  const geminiStacked = (await paneUi.findAll({ type: 'Box', text: /^Gemini$|^ {8}(?:5h|wk|OK$)/ }))
+  expect(geminiStacked.some(row => row.text === 'Gemini')).toBe(true)
+  expect(geminiStacked.some(row => row.text === '        OK')).toBe(true)
+  await paneUi.redraw(pane.props)
+
+  await bandUi.redraw({ ...band.props, bodyColumns: 160 })
+  expect(await bandText()).toContain(' │ Gemini 5h 4% · wk 2% │ /codex-workers')
+  await bandUi.redraw({ ...band.props, bodyColumns: 80 })
+  expect(await bandText()).not.toContain('Gemini')
+
   await paneUi.unmount()
   await bandUi.unmount()
 })

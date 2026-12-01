@@ -8,11 +8,13 @@ queue_dir=${CODEX_QUEUE_DIR:-"$HOME/.claude/codex-queue"}
 runs_dir=${CODEX_RUNS_DIR:-"$HOME/.claude/codex-runs"}
 usage_cmd=${CODEX_USAGE_CMD:-"$script_dir/codex-usage.sh"}
 run_cmd=${CODEX_RUN_CMD:-"$script_dir/codex-run.sh"}
+gemini_usage_cmd=${GEMINI_USAGE_CMD:-"$script_dir/gemini-usage.sh"}
+gemini_run_cmd=${GEMINI_RUN_CMD:-"$script_dir/gemini-run.sh"}
 
 fail() { printf 'codex-queue: %s\n' "$*" >&2; exit 1; }
 usage() {
   cat >&2 <<'EOF'
-Usage: codex-queue.sh add <effort> <sandbox> <workdir> <brief> [--batch NAME] [--priority N] [--model M] [--force]
+Usage: codex-queue.sh add <effort> <sandbox> <workdir> <brief> [--batch NAME] [--priority N] [--model M] [--engine codex|gemini|auto] [--force]
        codex-queue.sh list [--json]
        codex-queue.sh drain [--max N] [--dry-run]
        codex-queue.sh failed [--json]
@@ -52,7 +54,7 @@ lock_queue() {
 add_entry() {
   [[ $# -ge 4 ]] || usage
   local effort=$1 sandbox=$2 workdir=$3 brief=$4
-  local force=no batch=adhoc priority=0 model='null' name timestamp created id staging
+  local force=no batch=adhoc priority=0 model='null' engine=codex name timestamp created id staging
   shift 4
   case $effort in low|medium|high) ;; *) usage ;; esac
   case $sandbox in read-only|workspace-write) ;; *) usage ;; esac
@@ -63,6 +65,12 @@ add_entry() {
       --batch) batch=$2 ;;
       --priority) [[ $2 =~ ^-?(0|[1-9][0-9]*)$ ]] || usage; priority=$2 ;;
       --model) model=$(jq -n --arg model "$2" '$model') || exit 1 ;;
+      --engine)
+        case $2 in
+          codex|gemini|auto) engine=$2 ;;
+          *) usage ;;
+        esac
+        ;;
       *) usage ;;
     esac
     shift 2
@@ -89,9 +97,9 @@ add_entry() {
   done
   if jq -n --arg id "$id" --arg name "$name" --arg batch "$batch" \
     --arg brief "$brief" --arg workdir "$workdir" --arg effort "$effort" \
-    --arg sandbox "$sandbox" --argjson model "$model" --argjson priority "$priority" \
-    --argjson created_at "$created" \
-    '{$id, $name, $batch, $brief, $workdir, $effort, $sandbox, $model, $priority,
+    --arg sandbox "$sandbox" --arg engine "$engine" --argjson model "$model" \
+    --argjson priority "$priority" --argjson created_at "$created" \
+    '{$id, $name, $batch, $brief, $workdir, $effort, $sandbox, $engine, $model, $priority,
       $created_at, status: "queued", launched_at: null, run_log: null}' > "$staging/entry" &&
     mv -f -- "$staging/entry" "$queue_dir/$id.json"; then
     rmdir -- "$staging" || exit 1
@@ -161,12 +169,15 @@ check_duplicate() {
 }
 
 occupied_slots() {
-  local record fields status pid launcher published=' ' count=0
+  local record fields status pid engine launcher published=' ' codex_count=0 gemini_count=0 entry_file
   for record in "$runs_dir"/*.json; do
-    fields=$(jq -r '[.status, .pid] | @tsv' "$record" 2>/dev/null) || continue
-    IFS=$'\t' read -r status pid <<< "$fields"
+    fields=$(jq -r '[.status, .pid, (.engine // "codex")] | @tsv' "$record" 2>/dev/null) || continue
+    IFS=$'\t' read -r status pid engine <<< "$fields"
     if [[ $status == running ]] && pid_alive "$pid"; then
-      count=$((count + 1))
+      case $engine in
+        gemini) gemini_count=$((gemini_count + 1)) ;;
+        *) codex_count=$((codex_count + 1)) ;;
+      esac
     fi
     case $status in
       running|done|failed|killed)
@@ -179,23 +190,69 @@ occupied_slots() {
   for record in "$queue_dir"/.launch-*; do
     pid=$(cat -- "$record" 2>/dev/null) || continue
     if pid_alive "$pid" && [[ $published != *" $pid "* ]]; then
-      count=$((count + 1))
+      entry_file=$queue_dir/${record##*/.launch-}.json
+      engine=codex
+      if [[ -f $entry_file ]]; then
+        engine=$(jq -r '.launched_engine // .engine // "codex"' "$entry_file" 2>/dev/null) || engine=codex
+      fi
+      case $engine in
+        gemini) gemini_count=$((gemini_count + 1)) ;;
+        *) codex_count=$((codex_count + 1)) ;;
+      esac
     elif [[ $dry_run == no ]]; then
       rm -f -- "$record" || return 1
     fi
   done
-  printf '%s\n' "$count"
+  printf '%s %s\n' "$codex_count" "$gemini_count"
+}
+
+usage_status() {
+  local out status=UNKNOWN
+  if out=$("$1"); then
+    case ${out##*$'\n'} in
+      STATUS=OK|STATUS=OK\ *) status=OK ;;
+      STATUS=THROTTLE|STATUS=THROTTLE\ *) status=THROTTLE ;;
+      STATUS=SQUEEZE|STATUS=SQUEEZE\ *) status=SQUEEZE ;;
+      STATUS=BLOCKED|STATUS=BLOCKED\ *) status=BLOCKED ;;
+    esac
+  fi
+  printf '%s\n' "$status"
+}
+
+engine_slots() {
+  local status=$1 occupied=$2 max=$3 slots=0
+  case $status in
+    OK) slots=$((max - occupied)) ;;
+    THROTTLE|SQUEEZE) slots=$((1 - occupied)) ;;
+  esac
+  (( slots > 0 )) || slots=0
+  printf '%s\n' "$slots"
+}
+
+engine_allows() {
+  local status=$1 slots=$2 selected=$3 effort=$4 priority=$5
+  (( selected < slots )) || return 1
+  case $status in
+    OK) return 0 ;;
+    THROTTLE) [[ $effort == low ]] ;;
+    SQUEEZE) [[ $effort == low ]] && (( priority < 0 )) ;;
+    *) return 1 ;;
+  esac
 }
 
 launch_entry() {
-  local now
-  command -v "$run_cmd" >/dev/null || {
-    printf 'codex-queue: runner is unavailable: %s\n' "$run_cmd" >&2
+  local chosen_engine=$1 chosen_run_cmd now
+  case $chosen_engine in
+    gemini) chosen_run_cmd=$gemini_run_cmd ;;
+    *) chosen_run_cmd=$run_cmd ;;
+  esac
+  command -v "$chosen_run_cmd" >/dev/null || {
+    printf 'codex-queue: runner is unavailable: %s\n' "$chosen_run_cmd" >&2
     return 1
   }
   now=$(date +%s) || return 1
-  jq --argjson now "$now" --arg log "$log" \
-    '.status = "launched" | .launched_at = $now | .run_log = $log' <<< "$entry" > "$lock_dir/entry" &&
+  jq --argjson now "$now" --arg log "$log" --arg engine "$chosen_engine" \
+    '.status = "launched" | .launched_at = $now | .run_log = $log | .launched_engine = $engine' <<< "$entry" > "$lock_dir/entry" &&
     mv -f -- "$lock_dir/entry" "$queue_dir/$id.json" || {
     rm -f -- "$lock_dir/entry"
     return 1
@@ -204,7 +261,16 @@ launch_entry() {
   # detaches the runner and reports errors during the startup check.
   if (
     export CODEX_BATCH="$batch"
-    if [[ -n $model ]]; then export CODEX_MODEL="$model"; fi
+    if [[ -n $model ]]; then
+      # Explicit-engine entries pass their model as given. An `auto` entry may land on either
+      # engine, so its model is passed only when it belongs to the chosen one (gemini-* for
+      # Gemini, anything else for Codex); otherwise that engine's default model is used.
+      case ${engine:-codex}:$chosen_engine:$model in
+        auto:gemini:gemini-*|gemini:gemini:*) export GEMINI_MODEL="$model" ;;
+        auto:gemini:*|auto:codex:gemini-*) ;;
+        *) export CODEX_MODEL="$model" ;;
+      esac
+    fi
     nohup /bin/bash -c '
       "$@" 3>&- &
       pid=$!
@@ -218,7 +284,7 @@ launch_entry() {
         [[ ! -f $record ]] || exit 0
       done
       exit "$rc"
-    ' codex-queue-launch "$run_cmd" "$effort" "$sandbox" "$workdir" "$brief"
+    ' codex-queue-launch "$chosen_run_cmd" "$effort" "$sandbox" "$workdir" "$brief"
   ) </dev/null > "$log" 2>&1; then
     return 0
   fi
@@ -232,8 +298,10 @@ launch_entry() {
 }
 
 drain() {
-  local max=4 dry_run=no status=UNKNOWN usage_output occupied slots=0
-  local entries entry id effort sandbox workdir brief batch model log selected=0 drained=0 remaining
+  local max=4 dry_run=no status=UNKNOWN gemini_status=UNKNOWN slots_out
+  local codex_occupied=0 gemini_occupied=0 codex_slots=0 gemini_slots=0
+  local entries entry id effort sandbox workdir brief batch model priority engine
+  local chosen_engine log codex_selected=0 gemini_selected=0 drained=0 remaining
   while [[ $# -gt 0 ]]; do
     case $1 in
       --max)
@@ -246,52 +314,61 @@ drain() {
   done
   if [[ $dry_run == no ]]; then lock_queue; fi
 
-  if usage_output=$("$usage_cmd"); then
-    case ${usage_output##*$'\n'} in
-      STATUS=OK|STATUS=OK\ *) status=OK ;;
-      STATUS=THROTTLE|STATUS=THROTTLE\ *) status=THROTTLE ;;
-      STATUS=SQUEEZE|STATUS=SQUEEZE\ *) status=SQUEEZE ;;
-      STATUS=BLOCKED|STATUS=BLOCKED\ *) status=BLOCKED ;;
-    esac
-  fi
-  case $status in
-    OK)
-      occupied=$(occupied_slots) || exit 1
-      slots=$((max - occupied))
-      ;;
-    THROTTLE|SQUEEZE)
-      # One worker at a time, not one per drain: running workers use up the slot.
-      occupied=$(occupied_slots) || exit 1
-      slots=$((1 - occupied))
-      ;;
-  esac
+  status=$(usage_status "$usage_cmd")
+  gemini_status=$(usage_status "$gemini_usage_cmd")
+  slots_out=$(occupied_slots) || exit 1
+  IFS=' ' read -r codex_occupied gemini_occupied <<< "$slots_out"
+  codex_slots=$(engine_slots "$status" "$codex_occupied" "$max")
+  gemini_slots=$(engine_slots "$gemini_status" "$gemini_occupied" "$max")
 
   entries=$(queued_entries | jq -c '.[]') || exit 1
   while IFS= read -r entry; do
-    [[ -n $entry && $selected -lt $slots ]] || break
+    [[ -n $entry ]] || break
+    if (( codex_selected >= codex_slots && gemini_selected >= gemini_slots )); then break; fi
     {
       IFS= read -r -d '' id && IFS= read -r -d '' effort && IFS= read -r -d '' sandbox &&
         IFS= read -r -d '' workdir && IFS= read -r -d '' brief && IFS= read -r -d '' batch &&
-        IFS= read -r -d '' model
-    } < <(jq -j '[.id, .effort, .sandbox, .workdir, .brief, .batch, (.model // "")] | .[] + "\u0000"' <<< "$entry") || exit 1
-    if [[ $status == THROTTLE && $effort != low ]]; then continue; fi
-    # SQUEEZE (the 5h window is 90-97% used): backlog work only, i.e. priority < 0 and low effort.
-    if [[ $status == SQUEEZE ]] && ! jq -e '.effort == "low" and ((.priority // 0) < 0)' <<< "$entry" >/dev/null; then continue; fi
+        IFS= read -r -d '' model && IFS= read -r -d '' priority && IFS= read -r -d '' engine
+    } < <(jq -j '[.id, .effort, .sandbox, .workdir, .brief, .batch, (.model // ""), (.priority // 0), (.engine // "codex")] | (.[] | tostring) + "\u0000"' <<< "$entry") || exit 1
+    chosen_engine=
+    case $engine in
+      codex)
+        if engine_allows "$status" "$codex_slots" "$codex_selected" "$effort" "$priority"; then
+          chosen_engine=codex
+        fi
+        ;;
+      gemini)
+        if engine_allows "$gemini_status" "$gemini_slots" "$gemini_selected" "$effort" "$priority"; then
+          chosen_engine=gemini
+        fi
+        ;;
+      auto)
+        if engine_allows "$status" "$codex_slots" "$codex_selected" "$effort" "$priority"; then
+          chosen_engine=codex
+        elif engine_allows "$gemini_status" "$gemini_slots" "$gemini_selected" "$effort" "$priority"; then
+          chosen_engine=gemini
+        fi
+        ;;
+    esac
+    [[ -n $chosen_engine ]] || continue
     log=$brief.queue.out
     if [[ $dry_run == yes ]]; then
       printf 'Would launch %s\n' "$id"
     else
-      if ! launch_entry 3> "$queue_dir/.launch-$id"; then
+      if ! launch_entry "$chosen_engine" 3> "$queue_dir/.launch-$id"; then
         rm -f -- "$queue_dir/.launch-$id"
         exit 1
       fi
       printf '%s\n' "$id"
       drained=$((drained + 1))
     fi
-    selected=$((selected + 1))
+    case $chosen_engine in
+      gemini) gemini_selected=$((gemini_selected + 1)) ;;
+      *) codex_selected=$((codex_selected + 1)) ;;
+    esac
   done <<< "$entries"
   remaining=$(queued_entries | jq 'length') || exit 1
-  printf 'DRAINED=%s QUEUED=%s STATUS=%s\n' "$drained" "$remaining" "$status"
+  printf 'DRAINED=%s QUEUED=%s STATUS=%s GEMINI=%s\n' "$drained" "$remaining" "$status" "$gemini_status"
 }
 
 case ${1:-} in
@@ -332,7 +409,7 @@ case ${1:-} in
     file=$queue_dir/$2.json
     [[ -f $file ]] || fail "no such entry: $2"
     tmp=$(mktemp "$file.XXXXXX") || exit 1
-    if ! { jq '.status = "queued" | .launched_at = null | .run_log = null' "$file" > "$tmp" &&
+    if ! { jq '.status = "queued" | .launched_at = null | .run_log = null | .launched_engine = null' "$file" > "$tmp" &&
       mv -f -- "$tmp" "$file"; }; then
       rm -f -- "$tmp"
       fail "could not requeue entry: $2"

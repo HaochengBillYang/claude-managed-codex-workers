@@ -1,0 +1,228 @@
+#!/bin/bash
+# Tests gemini-run.sh with stub agy binaries.
+# Never runs the real agy. bash 3.2 compatible; works with BSD and GNU tools.
+set -u
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+RUN=$REPO/skills/codex/scripts/gemini-run.sh
+TEMP=$(mktemp -d); trap 'rm -rf "$TEMP"' EXIT
+PASS=0; FAIL=0
+ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
+
+# Isolate from real agy / user home.
+export HOME="$TEMP/home"
+mkdir -p "$TEMP/bin" "$HOME"
+
+# Also place a failing agy in PATH so gemini-usage.sh never hits any real binary.
+cat > "$TEMP/bin/agy" <<'EOF'
+#!/bin/bash
+echo "stub PATH agy should not be called directly" >&2
+exit 1
+EOF
+chmod +x "$TEMP/bin/agy"
+
+stub() { printf '#!/bin/bash\nif [ "${1:-}" = "--print" ] && [ "${2:-}" = "/usage" ]; then exit 0; fi\n%s\n' "$2" > "$TEMP/bin/$1"; chmod +x "$TEMP/bin/$1"; }
+stub ok '
+echo "{\"event\":\"init\",\"conversation_id\":\"c1\",\"init\":{\"model\":\"gemini-4-hydrogen-low\"}}"
+echo "{\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"2\"}}"
+echo "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"2\n\",\"duration_seconds\":1.0,\"num_turns\":1,\"usage\":{}}}"
+exit 0'
+stub denied '
+echo "{\"event\":\"init\",\"conversation_id\":\"c2\"}"
+echo "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c2\",\"status\":\"SUCCESS\",\"response\":\"\",\"denied_actions\":[{\"action\":\"command\",\"display_name\":\"Bash\"}],\"duration_seconds\":1.0,\"num_turns\":1,\"usage\":{}}}"
+exit 0'
+stub hang '
+echo "{\"event\":\"init\",\"conversation_id\":\"c3\"}"
+sleep 30
+exit 0'
+stub limit '
+echo "{\"event\":\"init\",\"conversation_id\":\"c4\"}"
+echo "ERROR: You have hit your usage limit." >&2
+exit 1'
+stub reslimit '
+echo "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c5\",\"status\":\"ERROR\",\"error\":\"quota exceeded\"}}"
+exit 1'
+stub quotaresp '
+echo "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c6\",\"status\":\"ERROR\",\"response\":\"I checked: no quota was used and nothing hit a rate limit.\"}}"
+exit 1'
+stub quotaout '
+echo "{\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"no quota was spent\"}}"
+exit 3'
+stub args '
+printf "%s\n" "$@" > "$ARGS_OUT"
+echo "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c6\",\"status\":\"SUCCESS\",\"response\":\"ok\",\"duration_seconds\":0.1,\"num_turns\":1,\"usage\":{}}}"
+exit 0'
+stub graceful 'trap '\'': > "$TERM_MARKER"; sleep 2; exit 0'\'' TERM
+: > "$READY_MARKER"
+while :; do sleep 0.1; done'
+stub stubborn 'trap '\'': > "$TERM_MARKER"'\'' TERM
+: > "$READY_MARKER"
+while :; do sleep 0.1; done'
+
+export REAL_JQ
+REAL_JQ=$(command -v jq) || exit 1
+cat > "$TEMP/bin/jq" <<'EOF'
+#!/bin/bash
+: > "$JQ_MARKER"
+if [[ -n ${FAIL_STATUS:-} ]]; then
+  for arg in "$@"; do
+    [[ $arg != "$FAIL_STATUS" ]] || exit 1
+  done
+fi
+exec "$REAL_JQ" "$@"
+EOF
+chmod +x "$TEMP/bin/jq"
+
+run_stub() {
+  local name=$1 bin=$2 sb=${3:-read-only} effort=${4:-low}
+  printf '# brief\n' > "$TEMP/$name.md"
+  AGY_BIN="$TEMP/bin/$bin" CODEX_RUNS_DIR="$TEMP/runs-$name" CODEX_IDLE_TIMEOUT=2 CODEX_WATCHDOG_INTERVAL=1 \
+    "$RUN" "$effort" "$sb" "$TEMP" "$TEMP/$name.md"
+}
+run_case() { # name stub -> prints "status failure"
+  run_stub "$@" >/dev/null 2>&1
+  jq -r '"\(.status) \(.failure)"' "$TEMP/runs-$1"/*.json
+}
+expect() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (got '$2', want '$3')"; fi; }
+
+echo '== gemini-run.sh classification, result, and watchdog'
+expect 'success is done with no failure'              "$(run_case a ok)"       'done null'
+expect 'result file contains result.response'        "$(cat "$TEMP/a.md.result")" '2'
+expect 'record has engine gemini and default model'  "$(jq -r '"\(.engine) \(.model)"' "$TEMP/runs-a"/*.json)" 'gemini gemini-4-hydrogen-low'
+expect 'SUCCESS with denied_actions is failed denied' "$(run_case d denied)"   'failed denied'
+run_stub d2 denied >/dev/null 2>&1; rc=$?
+if [ "$rc" -ne 0 ]; then ok "a denied run exits nonzero although agy exited 0 (rc=$rc)"; else bad 'a denied run exits nonzero although agy exited 0 (got rc=0)'; fi
+run_stub a2 ok >/dev/null 2>&1; rc=$?
+expect 'a done run exits 0' "$rc" 0
+expect '"quota" in the answer text of a failed run is not a limit' "$(run_case q quotaresp)" 'failed error'
+start=$(date +%s); got=$(run_case b hang); took=$(( $(date +%s) - start ))
+expect 'a silent worker is stopped as stalled'       "$got"                   'failed stalled'
+if [ "$took" -lt 20 ]; then ok "the watchdog stops it well before the stub's 30 s (${took}s)"; else bad "watchdog too slow (${took}s)"; fi
+expect 'a usage limit on stderr is rate_limit'       "$(run_case c limit)"    'failed rate_limit'
+expect 'a quota error in result is rate_limit'       "$(run_case r reslimit)" 'failed rate_limit'
+expect '"quota" in agent_response is not a limit'    "$(run_case e quotaout)" 'failed error'
+if ls "$TEMP"/*.stalled >/dev/null 2>&1; then bad 'stall markers left behind'; else ok 'no stall markers left behind'; fi
+
+echo '== gemini-run.sh sandbox mode arguments'
+export ARGS_OUT="$TEMP/args-ro.txt"
+run_stub ro args read-only medium >/dev/null 2>&1
+if ! grep -Fxq -- '--mode' "$TEMP/args-ro.txt" && grep -Fxq -- 'gemini-4-hydrogen-medium' "$TEMP/args-ro.txt"; then
+  ok 'read-only omits --mode accept-edits and passes medium model'
+else
+  bad 'read-only omits --mode accept-edits and passes medium model'
+fi
+export ARGS_OUT="$TEMP/args-ww.txt"
+run_stub ww args workspace-write high >/dev/null 2>&1
+if grep -Fxq -- '--mode' "$TEMP/args-ww.txt" && grep -Fxq -- 'accept-edits' "$TEMP/args-ww.txt" && grep -Fxq -- 'gemini-4-hydrogen-high' "$TEMP/args-ww.txt"; then
+  ok 'workspace-write passes --mode accept-edits and high model'
+else
+  bad 'workspace-write passes --mode accept-edits and high model'
+fi
+unset ARGS_OUT
+
+echo '== gemini-run.sh record handling and signals'
+prune_dir="$TEMP/runs-prune"
+mkdir -p "$prune_dir"
+printf '{"status":"running","pid":%s}\n' "$$" > "$prune_dir/001.json"
+printf '{"status":"running","pid":2147483647}\n' > "$prune_dir/002.json"
+printf '{"status":"done","pid":%s}\n' "$$" > "$prune_dir/003.json"
+for ((i=4; i<=52; i++)); do
+  printf '{"status":"done"}\n' > "$(printf '%s/%03d.json' "$prune_dir" "$i")"
+done
+run_stub prune ok >/dev/null 2>&1
+records=("$prune_dir"/*.json)
+if [[ -f $prune_dir/001.json && ! -e $prune_dir/002.json && ! -e $prune_dir/003.json &&
+      -f $prune_dir/004.json && ${#records[@]} -eq 51 ]]; then
+  ok 'pruning keeps the newest 50 plus an older live running record'
+else
+  bad 'pruning keeps the newest 50 plus an older live running record'
+fi
+
+export JQ_MARKER="$TEMP/jq.used"
+if PATH="$TEMP/bin:$PATH" run_stub path ok >/dev/null 2>&1 && [[ -f $JQ_MARKER ]]; then
+  ok 'record writing uses jq from PATH'
+else
+  bad 'record writing uses jq from PATH'
+fi
+
+check_write_failure() {
+  if [[ $1 -ne 0 ]] && grep -q "failed to write final record .* (status $2)" "$3"; then
+    ok "a failed $2 record write exits nonzero and reports to stderr"
+  else
+    bad "a failed $2 record write exits nonzero and reports to stderr"
+  fi
+}
+PATH="$TEMP/bin:$PATH" FAIL_STATUS=done run_stub write-failure ok > /dev/null 2>"$TEMP/write-error"
+check_write_failure "$?" done "$TEMP/write-error"
+
+wait_for_file() {
+  local attempt
+  for ((attempt=0; attempt<100; attempt++)); do
+    [[ -e $1 ]] && return 0
+    sleep 0.05
+  done
+  return 1
+}
+
+signal_case() {
+  local name=$1 worker=$2 fail_status=${3:-}
+  local wrapper child record rc started elapsed attempt
+  local records
+  printf '# brief\n' > "$TEMP/$name.md"
+  PATH="$TEMP/bin:$PATH" FAIL_STATUS="$fail_status" TERM_MARKER="$TEMP/$name.term" READY_MARKER="$TEMP/$name.ready" \
+    AGY_BIN="$TEMP/bin/$worker" CODEX_RUNS_DIR="$TEMP/runs-$name" CODEX_WATCHDOG_INTERVAL=1 \
+    "$RUN" low read-only "$TEMP" "$TEMP/$name.md" > /dev/null 2>"$TEMP/$name.error" &
+  wrapper=$!
+  for ((attempt=0; attempt<100; attempt++)); do
+    records=("$TEMP/runs-$name/"*"-$wrapper.json")
+    record=${records[0]}
+    [[ -f $record ]] && break
+    sleep 0.05
+  done
+  if ! wait_for_file "$TEMP/$name.ready" || ! child=$(jq -er '.pid' "$record"); then
+    bad "$name worker becomes ready"
+    kill -TERM "$wrapper" 2>/dev/null
+    wait "$wrapper"
+    return
+  fi
+  started=$SECONDS
+  kill -TERM "$wrapper"
+  if wait_for_file "$TEMP/$name.term" && kill -0 "$child" 2>/dev/null &&
+    jq -e '.status == "running"' "$record" >/dev/null; then
+    ok "$name worker stays recorded as running while alive after TERM"
+  else
+    bad "$name worker stays recorded as running while alive after TERM"
+  fi
+  while kill -0 "$wrapper" 2>/dev/null && (( SECONDS - started < 15 )); do
+    sleep 0.1
+  done
+  if kill -0 "$wrapper" 2>/dev/null; then
+    bad "$name wrapper exits within 15 seconds"
+    kill -KILL "$child" "$wrapper" 2>/dev/null
+  fi
+  wait "$wrapper"
+  rc=$?
+  elapsed=$((SECONDS - started))
+  if [[ -n $fail_status ]]; then
+    check_write_failure "$rc" killed "$TEMP/$name.error"
+  elif [[ $rc -eq 130 ]] && ! kill -0 "$child" 2>/dev/null &&
+    jq -e '.status == "killed" and .exit_code == 130' "$record" >/dev/null; then
+    ok "$name worker has exited before killed is recorded"
+  else
+    bad "$name worker has exited before killed is recorded"
+    kill -KILL "$child" 2>/dev/null
+  fi
+  if [[ $worker == stubborn ]]; then
+    if (( elapsed >= 9 && elapsed <= 13 )); then
+      ok "a TERM-resistant worker is killed after the grace period (${elapsed}s)"
+    else
+      bad "a TERM-resistant worker is killed after the grace period (${elapsed}s)"
+    fi
+  fi
+}
+signal_case graceful graceful
+signal_case stubborn stubborn
+signal_case signal-write-failure graceful killed
+
+echo "== $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

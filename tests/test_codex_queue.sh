@@ -46,13 +46,27 @@ printf '%s\n' "$CODEX_BATCH" "${CODEX_MODEL:-}" "$@" > "$4.args.tmp" &&
   mv -- "$4.args.tmp" "$4.args"
 sleep 3
 EOF
-chmod +x "$TEMP/usage stub" "$TEMP/run stub" || exit 1
+cat > "$TEMP/gemini usage stub" <<'EOF'
+#!/bin/bash
+printf 'Gemini usage (live)\nSTATUS=%s\n' "${GEMINI_TEST_STATUS:-UNKNOWN}"
+EOF
+cat > "$TEMP/gemini run stub" <<'EOF'
+#!/bin/bash
+jq -es --arg brief "$4" 'any(.[]; .brief == $brief and .status == "launched")' \
+  "$CODEX_QUEUE_DIR"/*.json >/dev/null || exit 1
+printf 'Gemini stub launched\n'
+printf '%s\n' "${CODEX_BATCH:-}" "${GEMINI_MODEL:-}" "$@" > "$4.gemini.args.tmp" &&
+  mv -- "$4.gemini.args.tmp" "$4.gemini.args"
+sleep 3
+EOF
+chmod +x "$TEMP/usage stub" "$TEMP/run stub" "$TEMP/gemini usage stub" "$TEMP/gemini run stub" || exit 1
 export CODEX_USAGE_CMD="$TEMP/usage stub" CODEX_RUN_CMD="$TEMP/run stub"
-unset CODEX_MODEL CODEX_BATCH USAGE_GATE
+export GEMINI_USAGE_CMD="$TEMP/gemini usage stub" GEMINI_RUN_CMD="$TEMP/gemini run stub"
+unset CODEX_MODEL GEMINI_MODEL CODEX_BATCH USAGE_GATE
 
 fixture() {
   WORK=$TEMP/$1
-  export CODEX_QUEUE_DIR="$WORK/queue" CODEX_RUNS_DIR="$WORK/runs" QUEUE_TEST_STATUS=OK
+  export CODEX_QUEUE_DIR="$WORK/queue" CODEX_RUNS_DIR="$WORK/runs" QUEUE_TEST_STATUS=OK GEMINI_TEST_STATUS=OK
   mkdir -p "$WORK/work dir" "$CODEX_RUNS_DIR" || exit 1
 }
 enqueue() {
@@ -106,7 +120,7 @@ printf '{"status":"running","pid":%s}\n' "$$" > "$CODEX_RUNS_DIR/live.json"
 printf '{"status":"running","pid":%s}\n' "$dead_pid" > "$CODEX_RUNS_DIR/dead.json"
 output=$("$QUEUE" drain --max 3) || exit 1
 check 'OK counts the live PID, ignores the dead PID and prints IDs followed by its summary' \
-  equal "$output" "$(printf '%s\n' "$first" "$second" 'DRAINED=2 QUEUED=2 STATUS=OK')"
+  equal "$output" "$(printf '%s\n' "$first" "$second" 'DRAINED=2 QUEUED=2 STATUS=OK GEMINI=OK')"
 check 'the first stub sees a launched entry before it starts' wait_for_file "$WORK/first brief.md.args"
 check 'the second stub sees a launched entry before it starts' wait_for_file "$WORK/second.md.args"
 check 'launch passes batch, model and the four launcher arguments' equal \
@@ -123,11 +137,11 @@ enqueue low next-low --priority 10 >/dev/null || exit 1
 export QUEUE_TEST_STATUS='THROTTLE RESETS=1 REASON=test'
 output=$("$QUEUE" drain) || exit 1
 check 'THROTTLE launches only the first eligible low-effort entry' \
-  equal "$output" "$(printf '%s\n' "$first" 'DRAINED=1 QUEUED=2 STATUS=THROTTLE')"
+  equal "$output" "$(printf '%s\n' "$first" 'DRAINED=1 QUEUED=2 STATUS=THROTTLE GEMINI=OK')"
 check 'THROTTLE runs the low-effort launcher' wait_for_file "$WORK/best-low.md.args"
 printf '{"status":"running","pid":%s}\n' "$$" > "$CODEX_RUNS_DIR/throttle-live.json"
 check 'THROTTLE launches nothing while a worker is already running' \
-  equal "$("$QUEUE" drain)" 'DRAINED=0 QUEUED=2 STATUS=THROTTLE'
+  equal "$("$QUEUE" drain)" 'DRAINED=0 QUEUED=2 STATUS=THROTTLE GEMINI=OK'
 rm -f "$CODEX_RUNS_DIR/throttle-live.json"
 check 'absent model leaves the launcher default in effect' equal "$(sed -n '1,3p' "$WORK/best-low.md.args")" $'adhoc\n\nlow'
 
@@ -135,12 +149,12 @@ fixture no-launch
 first=$(enqueue low pending) || exit 1
 cp -R -- "$WORK" "$TEMP/before" || exit 1
 export QUEUE_TEST_STATUS='BLOCKED UNTIL=1795300212 REASON=test'
-check 'BLOCKED launches zero' equal "$("$QUEUE" drain)" 'DRAINED=0 QUEUED=1 STATUS=BLOCKED'
+check 'BLOCKED launches zero' equal "$("$QUEUE" drain)" 'DRAINED=0 QUEUED=1 STATUS=BLOCKED GEMINI=OK'
 export QUEUE_TEST_STATUS=UNKNOWN
-check 'UNKNOWN launches zero' equal "$("$QUEUE" drain)" 'DRAINED=0 QUEUED=1 STATUS=UNKNOWN'
+check 'UNKNOWN launches zero' equal "$("$QUEUE" drain)" 'DRAINED=0 QUEUED=1 STATUS=UNKNOWN GEMINI=OK'
 export QUEUE_TEST_STATUS=OK
 check 'dry-run previews the eligible ID and reports actual counts' equal "$("$QUEUE" drain --dry-run)" \
-  "$(printf '%s\n' "Would launch $first" 'DRAINED=0 QUEUED=1 STATUS=OK')"
+  "$(printf '%s\n' "Would launch $first" 'DRAINED=0 QUEUED=1 STATUS=OK GEMINI=OK')"
 check 'BLOCKED, UNKNOWN and dry-run leave entries and logs untouched' diff -r "$TEMP/before" "$WORK"
 
 echo '== Concurrent drain and add'
@@ -159,9 +173,9 @@ else
   bad 'lock holder completes successfully'
 fi
 check 'the concurrent add does not increase the launch limit' \
-  equal "$(cat "$WORK/drain.out")" "$(printf '%s\n' "$first" 'DRAINED=1 QUEUED=1 STATUS=OK')"
+  equal "$(cat "$WORK/drain.out")" "$(printf '%s\n' "$first" 'DRAINED=1 QUEUED=1 STATUS=OK GEMINI=OK')"
 check 'a second drain counts the live launcher before a run record exists' \
-  equal "$("$QUEUE" drain --max 1)" 'DRAINED=0 QUEUED=1 STATUS=OK'
+  equal "$("$QUEUE" drain --max 1)" 'DRAINED=0 QUEUED=1 STATUS=OK GEMINI=OK'
 check 'the concurrent entry is still queued' equal "$("$QUEUE" list --json | jq -r '.[].id')" "$second"
 
 echo '== SQUEEZE, failed and requeue'
@@ -171,12 +185,12 @@ enqueue medium backlog-medium --priority -1 >/dev/null || exit 1
 backlog=$(enqueue low backlog-low --priority -1) || exit 1
 export QUEUE_TEST_STATUS='SQUEEZE UNTIL=1795300212 REASON=5h=93%'
 check 'SQUEEZE launches only low-effort backlog (priority < 0)' \
-  equal "$("$QUEUE" drain)" "$(printf '%s\n' "$backlog" 'DRAINED=1 QUEUED=2 STATUS=SQUEEZE')"
+  equal "$("$QUEUE" drain)" "$(printf '%s\n' "$backlog" 'DRAINED=1 QUEUED=2 STATUS=SQUEEZE GEMINI=OK')"
 wait_for_file "$WORK/backlog-low.md.args" >/dev/null
 printf '{"status":"running","pid":%s}\n' "$$" > "$CODEX_RUNS_DIR/squeeze-live.json"
 enqueue low backlog-two --priority -2 >/dev/null || exit 1
 check 'SQUEEZE launches nothing while a worker is running' \
-  equal "$("$QUEUE" drain)" 'DRAINED=0 QUEUED=3 STATUS=SQUEEZE'
+  equal "$("$QUEUE" drain)" 'DRAINED=0 QUEUED=3 STATUS=SQUEEZE GEMINI=OK'
 rm -f "$CODEX_RUNS_DIR/squeeze-live.json"
 launched_at=$(jq -r '.launched_at' "$CODEX_QUEUE_DIR/$backlog.json")
 jq -n --arg b "$WORK/backlog-low.md" --argjson s "$launched_at" \
@@ -212,7 +226,7 @@ mkdir "$CODEX_QUEUE_DIR/.lock" || exit 1
 printf '%s\n' "$dead_pid" > "$CODEX_QUEUE_DIR/.lock/pid-$dead_pid"
 touch "$CODEX_QUEUE_DIR/.lock/entry"
 check 'drain takes over a dead holder with leftover staging data' \
-  equal "$("$QUEUE" drain --max 0)" 'DRAINED=0 QUEUED=1 STATUS=OK'
+  equal "$("$QUEUE" drain --max 0)" 'DRAINED=0 QUEUED=1 STATUS=OK GEMINI=OK'
 check 'recovered lock is released' test ! -e "$CODEX_QUEUE_DIR/.lock"
 
 fixture duplicate
@@ -286,6 +300,79 @@ printf '#!/nonexistent-queue-test-interpreter\n' > "$WORK/broken-runner"
 chmod +x "$WORK/broken-runner" || exit 1
 check 'drain fails when the runner cannot exec' rejects env CODEX_RUN_CMD="$WORK/broken-runner" "$QUEUE" drain
 check 'a runner exec error restores the queued entry and clears the launch marker' queued_after_failure
+
+echo '== Gemini lane routing'
+fixture gemini-routing
+codex_only=$(enqueue low codex-only --priority 30) || exit 1
+legacy=$(enqueue low legacy-no-engine --priority 25) || exit 1
+edit_record "$legacy" 'del(.engine)' || exit 1
+gemini_only=$(enqueue medium gemini-only --priority 20 --engine gemini --model g-custom) || exit 1
+auto_entry=$(enqueue high auto-task --priority 10 --engine auto) || exit 1
+check 'add stores default engine codex' jq -e '.engine == "codex"' "$CODEX_QUEUE_DIR/$codex_only.json"
+check 'add --engine gemini stores engine gemini' jq -e '.engine == "gemini"' "$CODEX_QUEUE_DIR/$gemini_only.json"
+check 'add --engine auto stores engine auto' jq -e '.engine == "auto"' "$CODEX_QUEUE_DIR/$auto_entry.json"
+check 'add rejects invalid --engine' rejects "$QUEUE" add low read-only "$WORK/work dir" "$WORK/codex-only.md" --engine bogus
+
+export QUEUE_TEST_STATUS='BLOCKED REASON=test' GEMINI_TEST_STATUS=OK
+output=$("$QUEUE" drain --max 1) || exit 1
+check 'when Codex is BLOCKED and Gemini is OK, only gemini-only runs up to max=1' \
+  equal "$output" "$(printf '%s\n' "$gemini_only" 'DRAINED=1 QUEUED=3 STATUS=BLOCKED GEMINI=OK')"
+check 'gemini runner receives the launch' wait_for_file "$WORK/gemini-only.md.gemini.args"
+check 'gemini launch records launched_engine and GEMINI_MODEL' jq -e \
+  '.launched_engine == "gemini"' "$CODEX_QUEUE_DIR/$gemini_only.json"
+check 'gemini runner receives GEMINI_MODEL' equal \
+  "$(sed -n '1,3p' "$WORK/gemini-only.md.gemini.args")" $'adhoc\ng-custom\nmedium'
+
+output=$("$QUEUE" drain --max 2) || exit 1
+check 'auto entry falls back to Gemini when Codex is BLOCKED and Gemini has a slot' \
+  equal "$output" "$(printf '%s\n' "$auto_entry" 'DRAINED=1 QUEUED=2 STATUS=BLOCKED GEMINI=OK')"
+check 'auto fallback runs on gemini runner' wait_for_file "$WORK/auto-task.md.gemini.args"
+check 'auto fallback records launched_engine gemini' jq -e \
+  '.launched_engine == "gemini"' "$CODEX_QUEUE_DIR/$auto_entry.json"
+
+fixture auto-model
+auto_codex_model=$(enqueue low auto-codex-model --engine auto --model gpt-6.2-sol) || exit 1
+export QUEUE_TEST_STATUS=BLOCKED GEMINI_TEST_STATUS=OK
+"$QUEUE" drain >/dev/null || exit 1
+check 'an auto entry with a Codex model routed to Gemini does not pass that model' wait_for_file "$WORK/auto-codex-model.md.gemini.args"
+check 'Gemini receives an empty GEMINI_MODEL for a Codex model name' equal \
+  "$(sed -n '2p' "$WORK/auto-codex-model.md.gemini.args")" ''
+
+fixture auto-both-blocked
+auto_blocked=$(enqueue low auto-blocked --engine auto) || exit 1
+export QUEUE_TEST_STATUS=BLOCKED GEMINI_TEST_STATUS=BLOCKED
+check 'auto entry stays queued when both Codex and Gemini are BLOCKED' \
+  equal "$("$QUEUE" drain)" 'DRAINED=0 QUEUED=1 STATUS=BLOCKED GEMINI=BLOCKED'
+check 'auto entry remains queued' jq -e '.status == "queued"' "$CODEX_QUEUE_DIR/$auto_blocked.json"
+
+export QUEUE_TEST_STATUS=OK GEMINI_TEST_STATUS=OK
+output=$("$QUEUE" drain) || exit 1
+check 'auto entry prefers Codex when Codex is OK' \
+  equal "$output" "$(printf '%s\n' "$auto_blocked" 'DRAINED=1 QUEUED=0 STATUS=OK GEMINI=OK')"
+check 'auto entry on Codex uses codex runner' wait_for_file "$WORK/auto-blocked.md.args"
+check 'auto entry on Codex records launched_engine codex' jq -e \
+  '.launched_engine == "codex"' "$CODEX_QUEUE_DIR/$auto_blocked.json"
+
+fixture per-engine-slots
+printf '{"status":"running","pid":%s}\n' "$$" > "$CODEX_RUNS_DIR/codex-absent.json"
+printf '{"status":"running","pid":%s,"engine":"codex"}\n' "$$" > "$CODEX_RUNS_DIR/codex-explicit.json"
+printf '{"status":"running","pid":%s,"engine":"gemini"}\n' "$$" > "$CODEX_RUNS_DIR/gemini-one.json"
+c1=$(enqueue low c1 --priority 20) || exit 1
+g1=$(enqueue low g1 --priority 10 --engine gemini) || exit 1
+export QUEUE_TEST_STATUS=OK GEMINI_TEST_STATUS=OK
+check 'per-engine slots: 2 Codex running and 1 Gemini running with max=2 leaves 0 Codex and 1 Gemini slot' \
+  equal "$("$QUEUE" drain --max 2)" "$(printf '%s\n' "$g1" 'DRAINED=1 QUEUED=1 STATUS=OK GEMINI=OK')"
+wait_for_file "$WORK/g1.md.gemini.args" >/dev/null
+check 'per-engine launch marker blocks second Gemini launch before run record exists' \
+  equal "$("$QUEUE" drain --max 2)" 'DRAINED=0 QUEUED=1 STATUS=OK GEMINI=OK'
+
+rm -f "$CODEX_RUNS_DIR"/*.json "$CODEX_QUEUE_DIR"/.launch-*
+launched_at=$(jq -r '.launched_at' "$CODEX_QUEUE_DIR/$g1.json")
+jq -n --arg b "$WORK/g1.md" --argjson s "$launched_at" \
+  '{id:"gr1", brief:$b, engine:"gemini", status:"failed", exit_code:1, failure:"rate_limit", started_at:$s}' \
+  > "$CODEX_RUNS_DIR/gr1.json"
+check 'failed lists failed Gemini runs by brief path' \
+  equal "$("$QUEUE" failed --json | jq -r '.[] | "\(.id) \(.failure)"')" "$g1 rate_limit"
 
 echo "== $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

@@ -1,10 +1,10 @@
 #!/bin/bash
 # End-to-end check of the Claude ⇄ Codex worker setup on this machine (macOS).
 # Spends a real Codex run (~1% of the 5h window); --gui adds a Calculator run.
-#   tests/e2e.sh [--gui] [--keep]
+#   tests/e2e.sh [--gui] [--keep] [--no-gemini]   (a Gemini section runs when agy is installed)
 set -u
-GUI=no; KEEP=no
-for a in "$@"; do case $a in --gui) GUI=yes;; --keep) KEEP=yes;; *) echo "unknown arg $a"; exit 2;; esac; done
+GUI=no; KEEP=no; GEMINI=yes
+for a in "$@"; do case $a in --gui) GUI=yes;; --keep) KEEP=yes;; --no-gemini) GEMINI=no;; *) echo "unknown arg $a"; exit 2;; esac; done
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 SCRIPTS=$HOME/.claude/skills/codex/scripts
@@ -64,6 +64,36 @@ Only the number shown on the display, digits only, no separators. If blocked, th
 EOF
   CODEX_BATCH="e2e" "$SCRIPTS/codex-run.sh" low workspace-write "$WORK" "$WORK/brief-gui.md" > "$WORK/gui.out" 2>&1
   check "Calculator shows 69104" grep -q '69,\?104' "$WORK/brief-gui.md.result"
+fi
+
+AGY=${AGY_BIN:-$HOME/.local/bin/agy}
+if [ $GEMINI = yes ] && [ -x "$AGY" ]; then
+  echo "== 4b. Gemini lane (agy)"
+  gstatus=$("$SCRIPTS/gemini-usage.sh" 2>&1 | tail -1)
+  check "gemini usage script ends with a STATUS line" sh -c "printf '%s' '$gstatus' | grep -qE '^STATUS=(OK|THROTTLE|SQUEEZE|BLOCKED|UNKNOWN)'"
+  echo "     $gstatus"
+  case $gstatus in
+    STATUS=BLOCKED*|STATUS=UNKNOWN*) echo "     Gemini not usable now; skipping the live Gemini worker." ;;
+    *)
+      mkdir -p "$WORK/gemini"
+      cat > "$WORK/gemini/brief-gemini.md" <<'EOF'
+# Task
+Create a file named e2e.txt in the current directory containing exactly the single line: gemini-ok
+Then reply with only: DONE
+# Constraints
+Touch nothing else.
+EOF
+      CODEX_BATCH="e2e" "$SCRIPTS/gemini-run.sh" low workspace-write "$WORK/gemini" "$WORK/gemini/brief-gemini.md" > "$WORK/gemini/run.out" 2>&1
+      grc=$?
+      check "gemini-run.sh exited 0" test $grc -eq 0
+      check "gemini worker wrote the file" sh -c "[ \"\$(cat '$WORK/gemini/e2e.txt' 2>/dev/null)\" = gemini-ok ]"
+      check "gemini event stream has init and result" sh -c "grep -q '\"event\":\"init\"' '$WORK/gemini/brief-gemini.md.events.jsonl' && grep -q '\"event\":\"result\"' '$WORK/gemini/brief-gemini.md.events.jsonl'"
+      grec=$(grep -l "\"brief\": \"$WORK/gemini/brief-gemini.md\"" "$RUNS"/*.json 2>/dev/null | head -1)
+      check "gemini run record written" test -n "$grec"
+      [ -n "$grec" ] && check "gemini record: engine=gemini, status=done, exit_code=0" \
+        jq -e '.engine=="gemini" and .status=="done" and .exit_code==0' "$grec"
+      ;;
+  esac
 fi
 
 if command -v claude >/dev/null; then

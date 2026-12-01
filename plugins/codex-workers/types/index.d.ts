@@ -1,11 +1,14 @@
 export type RunStatus = 'running' | 'done' | 'failed' | 'killed'
 
+export type RunEngine = 'codex' | 'gemini'
+
 export type RunRecord = {
   id: string
   name: string
   batch: string
+  engine?: RunEngine
   effort: 'low' | 'medium' | 'high'
-  /** Codex model id (e.g. gpt-6.2-sol); absent in records written before codex-run.sh recorded it. */
+  /** Model id (e.g. gpt-6.2-sol, gemini-4-hydrogen-low); absent in older records. */
   model?: string
   sandbox: 'read-only' | 'workspace-write'
   pid: number
@@ -54,6 +57,7 @@ declare module 'claude-code' {
     'codex-workers': {
       runs: Shaped<WorkersSnapshot>
       usage: Shaped<CodexUsage>
+      geminiUsage: Shaped<CodexUsage | null>
       claudeUsage: Shaped<ClaudeUsage>
       seenIds: Shaped<string[]>
       paneOpen: boolean

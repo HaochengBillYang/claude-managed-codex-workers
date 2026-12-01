@@ -1,0 +1,182 @@
+#!/bin/bash
+# Usage: gemini-run.sh <low|medium|high|xhigh> <read-only|workspace-write> <workdir> <brief-file> (model: $GEMINI_MODEL, default gemini-4-hydrogen-<effort>)
+set -u
+
+LOCAL_AGY="$HOME/.local/bin/agy"
+if [ -n "${AGY_BIN:-}" ]; then AGY=$AGY_BIN
+elif [ -x "$LOCAL_AGY" ]; then AGY=$LOCAL_AGY
+else AGY=$(command -v agy || echo agy)
+fi
+JQ=$(command -v jq) || JQ=/usr/bin/jq
+RUNS_DIR=${CODEX_RUNS_DIR:-"$HOME/.claude/codex-runs"}
+BATCH=${CODEX_BATCH:-adhoc}
+EFFORT=$1
+SB=$2
+DIR=$3
+BRIEF=$4
+MODEL=${GEMINI_MODEL:-gemini-4-hydrogen-$EFFORT}
+
+MODE_ARGS=()
+if [ "$SB" = "workspace-write" ]; then
+  MODE_ARGS=(--mode accept-edits)
+fi
+
+brief_path=$BRIEF
+workdir_path=$DIR
+case $brief_path in /*) ;; *) brief_path=$PWD/$brief_path;; esac
+case $workdir_path in /*) ;; *) workdir_path=$PWD/$workdir_path;; esac
+name=${BRIEF##*/}
+name=${name%.md}
+
+prompt=$(cat -- "$BRIEF") || exit 1
+mkdir -p -- "$RUNS_DIR" || exit 1
+# Derive the ID and epoch timestamp from the same clock reading.
+timestamp=$(date '+%Y%m%d-%H%M%S %s') || exit 1
+id=${timestamp% *}-$$
+started_at=${timestamp##* }
+record=$RUNS_DIR/$id.json
+
+write_record() {
+  "$JQ" -n \
+    --arg id "$id" --arg name "$name" --arg batch "$BATCH" \
+    --arg brief "$brief_path" --arg workdir "$workdir_path" \
+    --arg effort "$EFFORT" --arg engine "gemini" --arg model "$MODEL" \
+    --arg sandbox "$SB" --argjson pid "$child_pid" \
+    --arg status "$1" --argjson exit_code "$2" \
+    --argjson started_at "$started_at" --argjson ended_at "$3" \
+    --arg failure "${FAILURE:-}" \
+    '{
+      $id, $name, $batch, $brief, $workdir, $effort, $engine, $model, $sandbox, $pid,
+      $status, $exit_code, $started_at, $ended_at,
+      failure: (if $failure == "" then null else $failure end),
+      events: ($brief + ".events.jsonl"),
+      result: ($brief + ".result"),
+      log: ($brief + ".log")
+    }' > "$record.tmp" && mv -f -- "$record.tmp" "$record"
+}
+
+write_final_record() {
+  local ended_at
+  if ! ended_at=$(date +%s) || ! write_record "$1" "$2" "$ended_at"; then
+    printf 'gemini-run: failed to write final record %s (status %s)\n' "$record" "$1" >&2
+    exit 1
+  fi
+}
+
+prune_records() (
+  LC_ALL=C
+  shopt -s nullglob
+  # IDs sort by start time, so finalizing a record does not change its rank.
+  records=("$RUNS_DIR"/*.json)
+  excess=$((${#records[@]} - 50))
+  for ((i=0; i<excess; i++)); do
+    candidate=${records[i]}
+    pid=$("$JQ" -r 'select(.status == "running") | .pid |
+      select(type == "number" and . > 0 and . <= 2147483647 and . == floor)' \
+      "$candidate" 2>/dev/null) || continue
+    if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
+      continue
+    fi
+    rm -f -- "$candidate"
+  done
+)
+
+child_pid=
+watchdog_pid=
+interrupted=
+finish_killed() {
+  trap '' INT TERM HUP
+  local deadline=$((SECONDS + 10))
+  if [[ -n $watchdog_pid ]]; then
+    kill "$watchdog_pid" 2>/dev/null
+  fi
+  kill -TERM "$child_pid" 2>/dev/null
+  while kill -0 "$child_pid" 2>/dev/null && (( SECONDS < deadline )); do
+    sleep 0.1
+  done
+  if kill -0 "$child_pid" 2>/dev/null; then
+    kill -KILL "$child_pid" 2>/dev/null
+  fi
+  wait "$child_pid" 2>/dev/null
+  write_final_record killed 130
+  prune_records
+  exit 130
+}
+on_signal() {
+  interrupted=yes
+  if [[ -n $child_pid ]]; then
+    finish_killed
+  fi
+}
+trap on_signal INT TERM HUP
+
+(cd "$DIR" && exec "$AGY" --print "$prompt" --model "$MODEL" --sandbox \
+  --settings '{"permissions":{"allow":["command(*)"]}}' \
+  --output-format stream-json --print-timeout 0 \
+  ${MODE_ARGS[@]+"${MODE_ARGS[@]}"}) \
+  > "$brief_path.events.jsonl" 2> "$brief_path.log" &
+child_pid=$!
+if [[ -n $interrupted ]]; then
+  finish_killed
+fi
+write_record running null null
+prune_records
+
+# Watchdog: a worker whose event stream stays silent for CODEX_IDLE_TIMEOUT seconds (default
+# 20 min) is stopped and recorded as `stalled`, e.g. after the Mac slept mid-run. Otherwise
+# a hung worker would hold a THROTTLE/SQUEEZE slot forever.
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
+IDLE=${CODEX_IDLE_TIMEOUT:-1200}
+rm -f -- "$brief_path.stalled"
+(
+  while kill -0 "$child_pid" 2>/dev/null; do
+    sleep "${CODEX_WATCHDOG_INTERVAL:-30}"
+    last=$(mtime "$brief_path.events.jsonl")
+    if [ $(( $(date +%s) - last )) -gt "$IDLE" ]; then
+      : > "$brief_path.stalled"; kill -TERM "$child_pid" 2>/dev/null; break
+    fi
+  done
+) &
+watchdog_pid=$!
+
+wait "$child_pid"
+rc=$?
+kill "$watchdog_pid" 2>/dev/null; wait "$watchdog_pid" 2>/dev/null
+
+result_json=$(grep '"result"' "$brief_path.events.jsonl" 2>/dev/null \
+  | "$JQ" -c 'select(.event == "result") | .result' 2>/dev/null | tail -1)
+if [ -n "$result_json" ]; then
+  "$JQ" -j '.response // empty' <<<"$result_json" > "$brief_path.result"
+fi
+
+status=failed
+FAILURE=
+if [ -f "$brief_path.stalled" ]; then
+  FAILURE=stalled
+  rm -f -- "$brief_path.stalled"
+elif [ "$rc" -eq 0 ] && [ -n "$result_json" ] && \
+     "$JQ" -e '.status == "SUCCESS"' <<<"$result_json" >/dev/null 2>&1; then
+  if "$JQ" -e '(.denied_actions // []) | length > 0' <<<"$result_json" >/dev/null 2>&1; then
+    FAILURE=denied
+  else
+    status=done
+  fi
+# Classify limits only from agy's stderr and its result event: never from agent_response deltas
+# or tool output, which may quote arbitrary text.
+elif { cat "$brief_path.log" 2>/dev/null
+       "$JQ" -c 'del(.response)' <<<"$result_json" 2>/dev/null   # never the model's own answer text
+     } | grep -qiE "usage limit|rate.?limit|rate_limit_reached|quota|\b429\b"; then
+  FAILURE=rate_limit
+else
+  FAILURE=error
+fi
+write_final_record "$status" "$rc"
+prune_records
+
+echo "gemini exit=$rc  result=$BRIEF.result  log=$BRIEF.log"
+grep -iE 'rate.?limit|usage limit|quota' "$brief_path.log" | tail -3
+"$(dirname "$0")/gemini-usage.sh"
+# A failed run must fail the exit code even when agy itself exited 0 (e.g. denied actions).
+if [ "$status" = done ]; then exit 0; fi
+[ "$rc" -ne 0 ] && exit "$rc"
+exit 1

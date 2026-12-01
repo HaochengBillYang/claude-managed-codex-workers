@@ -177,3 +177,29 @@ Directory `$CODEX_QUEUE_DIR`, default `~/.claude/codex-queue/`. One file per tas
 - `codex-run.sh` stops a worker whose event stream has been silent for `CODEX_IDLE_TIMEOUT` seconds (default 1200) and records `failure: "stalled"`. This happened after the Mac slept mid-run: hung workers held the THROTTLE slot for hours.
 - Limit detection reads only Codex's stderr and its `error`/`turn.failed` events, never item output. A worker reading text that mentions "quota" was mislabelled `rate_limit`.
 - `tests/test_codex_run.sh` covers both with stub binaries.
+
+## Gemini lane (2026-12-01)
+
+A second worker engine next to Codex: Google's Antigravity CLI `agy` (Gemini 4 Hydrogen), signed in once interactively. It uses the same run-record (Contract A), queue (Contract D) and pane, so the owner sees one workflow view.
+
+### Contract E: Gemini runner and usage
+- `skills/codex/scripts/gemini-run.sh <low|medium|high|xhigh> <read-only|workspace-write> <workdir> <brief-file>` has the same CLI shape and outputs as `codex-run.sh`:
+  - Binary: `$AGY_BIN`, else `~/.local/bin/agy`, else `agy` on PATH. Model: `gemini-4-hydrogen-<effort>` (`$GEMINI_MODEL` overrides).
+  - Runs in `<workdir>`: `agy --print "$(cat brief)" --model M --sandbox --settings '{"permissions":{"allow":["command(*)"]}}' --output-format stream-json --print-timeout 0`. Headless agy auto-denies every shell command that isn't allowed (verified 2026-12-01), so the per-run allow rule (never saved) is required. `--sandbox` blocks writes outside the workdir at the OS level (verified: "Operation not permitted").
+  - `workspace-write` adds `--mode accept-edits` (file-edit tools auto-approved). `read-only` omits it: file-edit tools are denied, but shell commands could still write inside the workdir, which is weaker than Codex read-only. Use it for reports, not for untrusted workdirs.
+  - Outputs: `<brief>.events.jsonl` (stdout), `<brief>.log` (stderr), `<brief>.result` = the final `result.response`. The run record matches Contract A, plus `"engine": "gemini"` and `"model"`. Codex records get `"engine": "codex"` (absent means codex).
+  - Status: done when exit 0, `result.status == "SUCCESS"` and `result.denied_actions` is empty or absent. A SUCCESS with denied actions is a failure `denied` (verified: agy reports SUCCESS with an empty response when it was refused). Otherwise failed, with `failure` = `rate_limit` (limit or quota text in stderr or the result, or status ERROR with a quota message), `stalled` (same watchdog as codex-run: events silent for `CODEX_IDLE_TIMEOUT`), or `error`.
+  - Same signal handling, atomic record writes and pruning rules as codex-run.sh (shared RUNS_DIR).
+- `skills/codex/scripts/gemini-usage.sh`: runs `agy --print "/usage" --output-format json` (it answers instantly) and prints in the same format as `codex-usage.sh`:
+  ```
+  Gemini usage (live)
+    5-hour window: N% used, resets <Ddd Mon DD HH:MM>
+    Weekly window: N% used (E% of week elapsed), resets <…>
+  STATUS=OK|THROTTLE|SQUEEZE|BLOCKED|UNKNOWN [UNTIL=epoch] [REASON=…]
+  ```
+  - used = round(100 × (1 − remaining_fraction)) per bucket (`window` "5h" / "weekly"), with the same thresholds as Codex (THROTTLE ≥70 or weekly ahead of pace by more than 15; SQUEEZE 90–96; BLOCKED ≥97 or weekly ≥95). No banked resets.
+  - Any failure (not signed in, no answer, malformed JSON) prints `STATUS=UNKNOWN REASON=…`. Fail closed.
+
+### Routing (queue)
+- Queue entries get an optional `"engine": "codex" | "gemini" | "auto"` (`add --engine`, default `codex`).
+- `drain` evaluates both budgets. An entry runs on its engine if that engine's budget allows it. An `auto` entry runs on Codex when Codex allows it, else on Gemini when Gemini allows it. Each engine has its own running-slot count (default max 4 each).

@@ -44,6 +44,7 @@ Codex   5h █░░░░░░░░░    9%  resets 23:10       wk ██░
 | `tests/review.sh`, `.github/workflows/ci.yml` | Local review checklist with optional live checks (`--live`, add `--gui` for Calculator), and CI for shell syntax, Ruby, and plugin checks on Ubuntu and macOS |
 | `tests/test_codex_run.sh`, `tests/test_codex_usage.sh`, `tests/test_resets_refresh.sh`, `tests/test_install.sh` | Tests for the run wrapper, usage checker, reset cache refresh and installer |
 | `docs/troubleshooting.md` | Common setup and runtime problems |
+| `skills/codex/scripts/gemini-run.sh`, `gemini-usage.sh` | Second worker engine: Gemini via Antigravity CLI `agy` (Google AI Pro). Same run records, pane and queue as Codex (`codex-queue.sh add --engine gemini|auto`) |
 | `docs/codex-workers-design.md` | Design of the worker visualizer |
 | `DESIGN.md`, `lib/`, `test/` | Smoke-test project (token-bucket rate limiter) built by two Codex workers |
 

@@ -76,3 +76,8 @@ Codex writes rate limits into every session log (`~/.codex/sessions/**/*.jsonl`,
 ## Updating
 - Edit the skill or plugin in this repo, then re-run `./install.sh`. For the plugin, once the change is pushed, run `claude plugin marketplace update claude-managed-codex-workers` to refresh the catalog, then `claude plugin update codex-workers@claude-managed-codex-workers` to update the installed plugin.
 - Git operations (commit, push, repo settings) are handled by the separate **Github Repo Manager** Claude session.
+
+## Gemini lane
+- Antigravity CLI `agy` at `~/.local/bin/agy` (install: `curl -fsSL https://antigravity.google/cli/install.sh | bash`, then sign in once by running `agy` in Terminal.app; the login needs a real terminal). The owner's Google AI Pro is a trial-tier entitlement: Gemini 4 Hydrogen only (low/medium/high/xhigh).
+- `gemini-usage.sh` (live from `agy /usage`) and `gemini-run.sh` mirror the Codex scripts. The queue routes `--engine auto` entries to Gemini when Codex is limited. GUI stays Codex-only.
+- Gates before going live: unit tests and the rate-limiter smoke test (passed 2026-12-01: 22/22 against Codex's suite, 7 of 8 planted bugs caught), then, after install, the live Gemini section of `tests/e2e.sh` and a demo batch through the queue.
