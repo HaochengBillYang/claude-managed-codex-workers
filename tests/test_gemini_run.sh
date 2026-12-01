@@ -276,5 +276,17 @@ expect 'an auth failure is retried once and the retry succeeds' "$(retry_case ra
 expect 'a plain error is not retried' "$(retry_case rp plainfail)" '1 failed no'
 if [ "$(cat "$TEMP/rp.rc")" -ne 0 ]; then ok 'a non-retried failure still exits nonzero'; else bad 'a non-retried failure still exits nonzero'; fi
 
+echo '== gemini-run.sh resolves a symlinked workdir (macOS /var -> /private/var)'
+# agy compares the resolved target path with the workspace path; a logical
+# (symlinked) workspace made every write look "outside" and denied it.
+stub where 'printf "%s\n" "$PWD" > "$WHERE_OUT"
+echo "{\"event\":\"result\",\"result\":{\"conversation_id\":\"w1\",\"status\":\"SUCCESS\",\"response\":\"ok\\n\"}}"; exit 0'
+mkdir -p "$TEMP/realdir"; ln -s "$TEMP/realdir" "$TEMP/linkdir"
+printf '# brief\n' > "$TEMP/realdir/w.md"
+WHERE_OUT="$TEMP/where.out" AGY_BIN="$TEMP/bin/where" CODEX_RUNS_DIR="$TEMP/runs-w" CODEX_IDLE_TIMEOUT=2 CODEX_WATCHDOG_INTERVAL=1 \
+  "$RUN" low workspace-write "$TEMP/linkdir" "$TEMP/linkdir/w.md" >/dev/null 2>&1
+expect 'agy runs with the physical workdir as $PWD' "$(cat "$TEMP/where.out" 2>/dev/null)" "$(cd "$TEMP/realdir" && pwd -P)"
+expect 'the run record keeps the workdir as given' "$(jq -r .workdir "$TEMP/runs-w"/*.json)" "$TEMP/linkdir"
+
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

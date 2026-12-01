@@ -110,7 +110,8 @@ on_signal() {
 }
 trap on_signal INT TERM HUP
 
-(cd "$DIR" && exec "$AGY" --print "$prompt" --model "$MODEL" --sandbox \
+# cd -P: agy compares resolved write targets with the workspace path, so the workspace must be physical (macOS /var -> /private/var).
+(cd -P "$DIR" && exec "$AGY" --print "$prompt" --model "$MODEL" --sandbox \
   --settings '{"permissions":{"allow":["command(*)"]}}' \
   --output-format stream-json --print-timeout 0 \
   ${MODE_ARGS[@]+"${MODE_ARGS[@]}"}) \
