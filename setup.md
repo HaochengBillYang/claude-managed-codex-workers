@@ -79,5 +79,5 @@ Codex writes rate limits into every session log (`~/.codex/sessions/**/*.jsonl`,
 
 ## Gemini lane
 - Antigravity CLI `agy` at `~/.local/bin/agy` (install: `curl -fsSL https://antigravity.google/cli/install.sh | bash`, then sign in once by running `agy` in Terminal.app; the login needs a real terminal). The owner's Google AI Pro is a trial-tier entitlement: Gemini 4 Hydrogen only (low/medium/high/xhigh).
-- `gemini-usage.sh` (live from `agy /usage`) and `gemini-run.sh` mirror the Codex scripts. The queue routes `--engine auto` entries to Gemini when Codex is limited. GUI stays Codex-only.
+- `gemini-usage.sh` (live from `agy /usage`) and `gemini-run.sh` mirror the Codex scripts. `gemini-run.sh` retries once on a stall or an agy auth failure (core: `gemini-run-once.sh`; 5-min awake-silence watchdog). `--engine auto` stays Codex-only until `GEMINI_AUTO=1`, which then picks the engine with more 5h headroom. GUI stays Codex-only.
 - Gates before going live: unit tests and the rate-limiter smoke test (passed 2026-12-01: 22/22 against Codex's suite, 7 of 8 planted bugs caught), then, after install, the live Gemini section of `tests/e2e.sh` and a demo batch through the queue.

@@ -35,7 +35,7 @@ if [[ -n ${USAGE_GATE:-} ]]; then
     sleep 0.05
   done
 fi
-printf 'Usage snapshot\nSTATUS=%s\n' "$QUEUE_TEST_STATUS"
+printf 'Usage snapshot\n  5-hour window: %s%% used, resets 23:10\nSTATUS=%s\n' "${CODEX_TEST_5H:-50}" "$QUEUE_TEST_STATUS"
 EOF
 cat > "$TEMP/run stub" <<'EOF'
 #!/bin/bash
@@ -48,7 +48,7 @@ sleep 3
 EOF
 cat > "$TEMP/gemini usage stub" <<'EOF'
 #!/bin/bash
-printf 'Gemini usage (live)\nSTATUS=%s\n' "${GEMINI_TEST_STATUS:-UNKNOWN}"
+printf 'Gemini usage (live)\n  5-hour window: %s%% used, resets 06:49\nSTATUS=%s\n' "${GEMINI_TEST_5H:-50}" "${GEMINI_TEST_STATUS:-UNKNOWN}"
 EOF
 cat > "$TEMP/gemini run stub" <<'EOF'
 #!/bin/bash
@@ -302,6 +302,7 @@ check 'drain fails when the runner cannot exec' rejects env CODEX_RUN_CMD="$WORK
 check 'a runner exec error restores the queued entry and clears the launch marker' queued_after_failure
 
 echo '== Gemini lane routing'
+export GEMINI_AUTO=1   # these cases test auto routing with the Gemini split switched on
 fixture gemini-routing
 codex_only=$(enqueue low codex-only --priority 30) || exit 1
 legacy=$(enqueue low legacy-no-engine --priority 25) || exit 1
@@ -352,6 +353,28 @@ check 'auto entry prefers Codex when Codex is OK' \
 check 'auto entry on Codex uses codex runner' wait_for_file "$WORK/auto-blocked.md.args"
 check 'auto entry on Codex records launched_engine codex' jq -e \
   '.launched_engine == "codex"' "$CODEX_QUEUE_DIR/$auto_blocked.json"
+
+unset GEMINI_AUTO
+fixture auto-off
+auto_off=$(enqueue low auto-off --engine auto) || exit 1
+export QUEUE_TEST_STATUS=BLOCKED GEMINI_TEST_STATUS=OK
+check 'with GEMINI_AUTO unset, an auto entry never goes to Gemini' \
+  equal "$("$QUEUE" drain)" 'DRAINED=0 QUEUED=1 STATUS=BLOCKED GEMINI=OK'
+
+export GEMINI_AUTO=1 QUEUE_TEST_STATUS=OK GEMINI_TEST_STATUS=OK
+fixture auto-headroom-gemini
+h1=$(enqueue low h1 --engine auto) || exit 1
+CODEX_TEST_5H=60 GEMINI_TEST_5H=20 "$QUEUE" drain >/dev/null || exit 1
+check 'auto goes to Gemini when Gemini has more 5h headroom' jq -e '.launched_engine == "gemini"' "$CODEX_QUEUE_DIR/$h1.json"
+fixture auto-headroom-codex
+h2=$(enqueue low h2 --engine auto) || exit 1
+CODEX_TEST_5H=20 GEMINI_TEST_5H=60 "$QUEUE" drain >/dev/null || exit 1
+check 'auto goes to Codex when Codex has more 5h headroom' jq -e '.launched_engine == "codex"' "$CODEX_QUEUE_DIR/$h2.json"
+fixture auto-headroom-tie
+h3=$(enqueue low h3 --engine auto) || exit 1
+CODEX_TEST_5H=40 GEMINI_TEST_5H=40 "$QUEUE" drain >/dev/null || exit 1
+check 'a headroom tie goes to Codex' jq -e '.launched_engine == "codex"' "$CODEX_QUEUE_DIR/$h3.json"
+unset GEMINI_AUTO
 
 fixture per-engine-slots
 printf '{"status":"running","pid":%s}\n' "$$" > "$CODEX_RUNS_DIR/codex-absent.json"

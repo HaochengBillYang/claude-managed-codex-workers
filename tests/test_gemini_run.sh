@@ -4,6 +4,7 @@
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 RUN=$REPO/skills/codex/scripts/gemini-run.sh
+export GEMINI_RETRY=0   # retry has its own tests below; keep the single-attempt expectations exact
 TEMP=$(mktemp -d); trap 'rm -rf "$TEMP"' EXIT
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
@@ -247,6 +248,33 @@ signal_case() {
 signal_case graceful graceful
 signal_case stubborn stubborn
 signal_case signal-write-failure graceful killed
+
+echo '== gemini-run.sh retries once on stalled or auth failure'
+# First call misbehaves, second succeeds (counter file per case).
+stub hangonce '
+n=$(( $(cat "$COUNTER" 2>/dev/null || echo 0) + 1 )); echo $n > "$COUNTER"
+if [ $n -eq 1 ]; then echo "{\"event\":\"init\",\"conversation_id\":\"h1\",\"init\":{}}"; sleep 30; exit 0; fi
+echo "{\"event\":\"result\",\"result\":{\"conversation_id\":\"h2\",\"status\":\"SUCCESS\",\"response\":\"ok\\n\"}}"; exit 0'
+stub authonce '
+n=$(( $(cat "$COUNTER" 2>/dev/null || echo 0) + 1 )); echo $n > "$COUNTER"
+if [ $n -eq 1 ]; then echo "Error: authentication interrupted." >&2; echo "error: authentication failed or timed out" >&2; exit 1; fi
+echo "{\"event\":\"result\",\"result\":{\"conversation_id\":\"a2\",\"status\":\"SUCCESS\",\"response\":\"ok\\n\"}}"; exit 0'
+stub plainfail 'echo "{\"event\":\"result\",\"result\":{\"conversation_id\":\"p1\",\"status\":\"ERROR\",\"response\":\"\"}}"; echo "boom" >&2; exit 1'
+retry_case() { # name stub -> sets rc; prints "<records> <last status> <attempt1 kept?>"
+  printf '# brief\n' > "$TEMP/$1.md"
+  GEMINI_RETRY=1 COUNTER="$TEMP/$1.count" AGY_BIN="$TEMP/bin/$2" CODEX_RUNS_DIR="$TEMP/runs-$1" \
+    CODEX_IDLE_TIMEOUT=2 CODEX_WATCHDOG_INTERVAL=1 "$RUN" low read-only "$TEMP" "$TEMP/$1.md" >/dev/null 2>&1
+  echo $? > "$TEMP/$1.rc"
+  n=$(ls "$TEMP/runs-$1"/*.json | wc -l | tr -d ' ')
+  last=$(jq -rs 'sort_by(.started_at, .id) | last | "\(.status)"' "$TEMP/runs-$1"/*.json)
+  kept=no; [ -f "$TEMP/$1.md.attempt1.events.jsonl" ] && kept=yes
+  echo "$n $last $kept"
+}
+expect 'a stalled attempt is retried once and the retry succeeds' "$(retry_case rh hangonce)" '2 done yes'
+expect 'a retried success exits 0' "$(cat "$TEMP/rh.rc")" 0
+expect 'an auth failure is retried once and the retry succeeds' "$(retry_case ra authonce)" '2 done yes'
+expect 'a plain error is not retried' "$(retry_case rp plainfail)" '1 failed no'
+if [ "$(cat "$TEMP/rp.rc")" -ne 0 ]; then ok 'a non-retried failure still exits nonzero'; else bad 'a non-retried failure still exits nonzero'; fi
 
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

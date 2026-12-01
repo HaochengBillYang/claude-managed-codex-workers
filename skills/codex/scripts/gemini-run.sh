@@ -1,194 +1,45 @@
 #!/bin/bash
-# Usage: gemini-run.sh <low|medium|high|xhigh> <read-only|workspace-write> <workdir> <brief-file> (model: $GEMINI_MODEL, default gemini-4-hydrogen-<effort>)
+# Usage: gemini-run.sh <low|medium|high|xhigh> <read-only|workspace-write> <workdir> <brief-file>
+# Runs one Gemini worker via gemini-run-once.sh. If that attempt ends `stalled`, or `error` from an
+# agy authentication failure (both seen live, e.g. right after the Mac woke), its events and log
+# are kept as <brief>.attempt1.events.jsonl / .attempt1.log and the worker is retried ONCE.
+# GEMINI_RETRY=0 disables the retry. Each attempt has its own run record (the first stays failed).
 set -u
-
-LOCAL_AGY="$HOME/.local/bin/agy"
-if [ -n "${AGY_BIN:-}" ]; then AGY=$AGY_BIN
-elif [ -x "$LOCAL_AGY" ]; then AGY=$LOCAL_AGY
-else AGY=$(command -v agy || echo agy)
-fi
-JQ=$(command -v jq) || JQ=/usr/bin/jq
+here=$(cd "$(dirname "$0")" && pwd) || exit 1
+once=$here/gemini-run-once.sh
 RUNS_DIR=${CODEX_RUNS_DIR:-"$HOME/.claude/codex-runs"}
-BATCH=${CODEX_BATCH:-adhoc}
-EFFORT=$1
-SB=$2
-DIR=$3
-BRIEF=$4
-MODEL=${GEMINI_MODEL:-gemini-4-hydrogen-$EFFORT}
+JQ=$(command -v jq) || JQ=/usr/bin/jq
+[ $# -eq 4 ] || { echo "usage: gemini-run.sh <effort> <sandbox> <workdir> <brief-file>" >&2; exit 2; }
+brief=$4
+case $brief in /*) brief_path=$brief ;; *) brief_path=$PWD/$brief ;; esac
 
-MODE_ARGS=()
-if [ "$SB" = "workspace-write" ]; then
-  MODE_ARGS=(--mode accept-edits)
-fi
+# A signal ends the whole worker: forward it to the running attempt, wait, and never retry.
+child=
+forward() { [ -n "$child" ] && kill -TERM "$child" 2>/dev/null; [ -n "$child" ] && wait "$child" 2>/dev/null; exit 130; }
+trap forward INT TERM HUP
+export GEMINI_RUN_ID_PID=$$   # records are named after this wrapper, as with codex-run.sh
+run_once() { "$once" "$@" & child=$!; wait "$child"; rc=$?; child=; }
 
-brief_path=$BRIEF
-workdir_path=$DIR
-case $brief_path in /*) ;; *) brief_path=$PWD/$brief_path;; esac
-case $workdir_path in /*) ;; *) workdir_path=$PWD/$workdir_path;; esac
-name=${BRIEF##*/}
-name=${name%.md}
+run_once "$@"
+[ "$rc" -eq 0 ] && exit 0
+[ "${GEMINI_RETRY:-1}" = 0 ] && exit "$rc"
 
-prompt=$(cat -- "$BRIEF") || exit 1
-mkdir -p -- "$RUNS_DIR" || exit 1
-# Derive the ID and epoch timestamp from the same clock reading.
-timestamp=$(date '+%Y%m%d-%H%M%S %s') || exit 1
-id=${timestamp% *}-$$
-started_at=${timestamp##* }
-record=$RUNS_DIR/$id.json
+# The record of the attempt that just ended: newest record for this brief.
+record=""
+for r in $(ls -t "$RUNS_DIR"/*.json 2>/dev/null | head -50); do
+  if "$JQ" -e --arg b "$brief_path" '.brief == $b' "$r" >/dev/null 2>&1; then record=$r; break; fi
+done
+failure=$([ -n "$record" ] && "$JQ" -r '.failure // ""' "$record" 2>/dev/null)
+retry=no
+case $failure in
+  stalled) retry=yes ;;
+  error) grep -qiE 'authentication (interrupted|failed)|sign in' "$brief_path.log" 2>/dev/null && retry=yes ;;
+esac
+[ $retry = yes ] || exit "$rc"
 
-write_record() {
-  "$JQ" -n \
-    --arg id "$id" --arg name "$name" --arg batch "$BATCH" \
-    --arg brief "$brief_path" --arg workdir "$workdir_path" \
-    --arg effort "$EFFORT" --arg engine "gemini" --arg model "$MODEL" \
-    --arg sandbox "$SB" --argjson pid "$child_pid" \
-    --arg status "$1" --argjson exit_code "$2" \
-    --argjson started_at "$started_at" --argjson ended_at "$3" \
-    --arg failure "${FAILURE:-}" \
-    '{
-      $id, $name, $batch, $brief, $workdir, $effort, $engine, $model, $sandbox, $pid,
-      $status, $exit_code, $started_at, $ended_at,
-      failure: (if $failure == "" then null else $failure end),
-      events: ($brief + ".events.jsonl"),
-      result: ($brief + ".result"),
-      log: ($brief + ".log")
-    }' > "$record.tmp" && mv -f -- "$record.tmp" "$record"
-}
-
-write_final_record() {
-  local ended_at
-  if ! ended_at=$(date +%s) || ! write_record "$1" "$2" "$ended_at"; then
-    printf 'gemini-run: failed to write final record %s (status %s)\n' "$record" "$1" >&2
-    exit 1
-  fi
-}
-
-prune_records() (
-  LC_ALL=C
-  shopt -s nullglob
-  # IDs sort by start time, so finalizing a record does not change its rank.
-  records=("$RUNS_DIR"/*.json)
-  excess=$((${#records[@]} - 50))
-  for ((i=0; i<excess; i++)); do
-    candidate=${records[i]}
-    pid=$("$JQ" -r 'select(.status == "running") | .pid |
-      select(type == "number" and . > 0 and . <= 2147483647 and . == floor)' \
-      "$candidate" 2>/dev/null) || continue
-    if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
-      continue
-    fi
-    rm -f -- "$candidate"
-  done
-)
-
-child_pid=
-watchdog_pid=
-interrupted=
-finish_killed() {
-  trap '' INT TERM HUP
-  local deadline=$((SECONDS + 10))
-  if [[ -n $watchdog_pid ]]; then
-    kill "$watchdog_pid" 2>/dev/null
-  fi
-  kill -TERM "$child_pid" 2>/dev/null
-  while kill -0 "$child_pid" 2>/dev/null && (( SECONDS < deadline )); do
-    sleep 0.1
-  done
-  if kill -0 "$child_pid" 2>/dev/null; then
-    kill -KILL "$child_pid" 2>/dev/null
-  fi
-  wait "$child_pid" 2>/dev/null
-  write_final_record killed 130
-  prune_records
-  exit 130
-}
-on_signal() {
-  interrupted=yes
-  if [[ -n $child_pid ]]; then
-    finish_killed
-  fi
-}
-trap on_signal INT TERM HUP
-
-(cd "$DIR" && exec "$AGY" --print "$prompt" --model "$MODEL" --sandbox \
-  --settings '{"permissions":{"allow":["command(*)"]}}' \
-  --output-format stream-json --print-timeout 0 \
-  ${MODE_ARGS[@]+"${MODE_ARGS[@]}"}) \
-  > "$brief_path.events.jsonl" 2> "$brief_path.log" &
-child_pid=$!
-if [[ -n $interrupted ]]; then
-  finish_killed
-fi
-write_record running null null
-prune_records
-
-# Watchdog: a worker whose event stream stays silent for CODEX_IDLE_TIMEOUT seconds (default
-# 20 min) is stopped and recorded as `stalled`, e.g. after the Mac slept mid-run. Otherwise
-# a hung worker would hold a THROTTLE/SQUEEZE slot forever.
-mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
-IDLE=${CODEX_IDLE_TIMEOUT:-1200}
-rm -f -- "$brief_path.stalled"
-(
-  # Count only *awake* silence: each check adds at most two intervals, so time the Mac
-  # spent asleep (one huge gap between checks) does not make the worker look stalled on wake.
-  interval=${CODEX_WATCHDOG_INTERVAL:-30}
-  prev_check=$(date +%s); prev_mtime=$(mtime "$brief_path.events.jsonl"); silent=0
-  while kill -0 "$child_pid" 2>/dev/null; do
-    sleep "$interval"
-    now=$(date +%s); cur_mtime=$(mtime "$brief_path.events.jsonl")
-    if [ "$cur_mtime" != "$prev_mtime" ]; then
-      silent=0
-    else
-      step=$(( now - prev_check )); cap=$(( interval * 2 ))
-      [ "$step" -gt "$cap" ] && step=$cap
-      silent=$(( silent + step ))
-    fi
-    prev_check=$now; prev_mtime=$cur_mtime
-    if [ "$silent" -gt "$IDLE" ]; then
-      : > "$brief_path.stalled"; kill -TERM "$child_pid" 2>/dev/null; break
-    fi
-  done
-) &
-watchdog_pid=$!
-
-wait "$child_pid"
-rc=$?
-kill "$watchdog_pid" 2>/dev/null; wait "$watchdog_pid" 2>/dev/null
-
-result_json=$(grep '"result"' "$brief_path.events.jsonl" 2>/dev/null \
-  | "$JQ" -c 'select(.event == "result") | .result' 2>/dev/null | tail -1)
-if [ -n "$result_json" ]; then
-  "$JQ" -j '.response // empty' <<<"$result_json" > "$brief_path.result"
-fi
-
-status=failed
-FAILURE=
-if [ -f "$brief_path.stalled" ]; then
-  FAILURE=stalled
-  rm -f -- "$brief_path.stalled"
-elif [ "$rc" -eq 0 ] && [ -n "$result_json" ] && \
-     "$JQ" -e '.status == "SUCCESS"' <<<"$result_json" >/dev/null 2>&1; then
-  if "$JQ" -e '(.denied_actions // []) | length > 0' <<<"$result_json" >/dev/null 2>&1; then
-    FAILURE=denied
-  else
-    status=done
-  fi
-# Classify limits only from agy's stderr and its result event: never from agent_response deltas
-# or tool output, which may quote arbitrary text.
-elif { cat "$brief_path.log" 2>/dev/null
-       "$JQ" -c 'del(.response)' <<<"$result_json" 2>/dev/null   # never the model's own answer text
-     } | grep -qiE "usage limit|rate.?limit|rate_limit_reached|quota|\b429\b"; then
-  FAILURE=rate_limit
-else
-  FAILURE=error
-fi
-write_final_record "$status" "$rc"
-prune_records
-
-echo "gemini exit=$rc  result=$BRIEF.result  log=$BRIEF.log"
-grep -iE 'rate.?limit|usage limit|quota' "$brief_path.log" | tail -3
-"$(dirname "$0")/gemini-usage.sh"
-# A failed run must fail the exit code even when agy itself exited 0 (e.g. denied actions).
-if [ "$status" = done ]; then exit 0; fi
-[ "$rc" -ne 0 ] && exit "$rc"
-exit 1
+mv -f -- "$brief_path.events.jsonl" "$brief_path.attempt1.events.jsonl" 2>/dev/null
+mv -f -- "$brief_path.log" "$brief_path.attempt1.log" 2>/dev/null
+echo "gemini-run: attempt 1 failed ($failure); retrying once (attempt 1 kept as $brief_path.attempt1.*)" >&2
+sleep 1   # a new second gives the retry its own run-record id (ids are <time>-<pid>)
+run_once "$@"
+exit "$rc"

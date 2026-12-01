@@ -55,6 +55,12 @@ The owner's Google AI Pro (a free year, trial-tier entitlement: Gemini 4 Hydroge
   - So review Gemini's tests with extra care, and always plant bugs.
   - A medium coding task cost about 4% of the 5h window.
 - **Failure "denied":** agy reports SUCCESS with denied_actions when headless permissions refused a tool. The runner records that as failed `denied` and exits nonzero.
+- **Reliability:**
+  - The Gemini watchdog is 5 min of awake silence (`GEMINI_IDLE_TIMEOUT`), because agy can hang after finishing.
+  - `gemini-run.sh` retries ONCE on `stalled` or an agy authentication failure (seen right after the Mac woke). It keeps the first attempt as `<brief>.attempt1.*`; `GEMINI_RETRY=0` disables the retry.
+  - The core runner is `gemini-run-once.sh`.
+  - Keep the Mac on the adapter: sleep on battery stalls every worker.
+- **`--engine auto`:** routes to Codex only, unless `GEMINI_AUTO=1`. Then an auto entry goes to whichever allowed engine has more 5h headroom (a tie goes to Codex). The owner decided this on 2026-12-01; it is switched on only after Gemini passes its live reliability gate (at least 9 of 10 identical runs on AC power).
 - **Data scope:** the owner allows Gemini everything Claude sees.
 
 ## 2. Pick effort

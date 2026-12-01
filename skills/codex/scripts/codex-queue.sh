@@ -206,8 +206,8 @@ occupied_slots() {
   printf '%s %s\n' "$codex_count" "$gemini_count"
 }
 
-usage_status() {
-  local out status=UNKNOWN
+usage_status() { # prints "<STATUS> <5h used %>" (100 when unknown) from one usage call
+  local out status=UNKNOWN pct=
   if out=$("$1"); then
     case ${out##*$'\n'} in
       STATUS=OK|STATUS=OK\ *) status=OK ;;
@@ -215,8 +215,9 @@ usage_status() {
       STATUS=SQUEEZE|STATUS=SQUEEZE\ *) status=SQUEEZE ;;
       STATUS=BLOCKED|STATUS=BLOCKED\ *) status=BLOCKED ;;
     esac
+    pct=$(printf '%s\n' "$out" | sed -n 's/^ *5-hour window: \([0-9][0-9]*\)% used.*/\1/p' | head -1)
   fi
-  printf '%s\n' "$status"
+  printf '%s %s\n' "$status" "${pct:-100}"
 }
 
 engine_slots() {
@@ -314,8 +315,8 @@ drain() {
   done
   if [[ $dry_run == no ]]; then lock_queue; fi
 
-  status=$(usage_status "$usage_cmd")
-  gemini_status=$(usage_status "$gemini_usage_cmd")
+  read -r status codex_5h <<< "$(usage_status "$usage_cmd")"
+  read -r gemini_status gemini_5h <<< "$(usage_status "$gemini_usage_cmd")"
   slots_out=$(occupied_slots) || exit 1
   IFS=' ' read -r codex_occupied gemini_occupied <<< "$slots_out"
   codex_slots=$(engine_slots "$status" "$codex_occupied" "$max")
@@ -343,9 +344,19 @@ drain() {
         fi
         ;;
       auto)
-        if engine_allows "$status" "$codex_slots" "$codex_selected" "$effort" "$priority"; then
+        # GEMINI_AUTO=1 (owner, 2026-12-01, enabled once Gemini passes its reliability gate): an
+        # auto entry goes to whichever allowed engine has MORE 5h headroom (lower used %); a tie
+        # goes to Codex. Otherwise auto stays Codex-only.
+        codex_ok=no; gemini_ok=no
+        engine_allows "$status" "$codex_slots" "$codex_selected" "$effort" "$priority" && codex_ok=yes
+        if [[ ${GEMINI_AUTO:-0} == 1 ]]; then
+          engine_allows "$gemini_status" "$gemini_slots" "$gemini_selected" "$effort" "$priority" && gemini_ok=yes
+        fi
+        if [[ $codex_ok == yes && $gemini_ok == yes ]]; then
+          if (( ${gemini_5h:-100} < ${codex_5h:-100} )); then chosen_engine=gemini; else chosen_engine=codex; fi
+        elif [[ $codex_ok == yes ]]; then
           chosen_engine=codex
-        elif engine_allows "$gemini_status" "$gemini_slots" "$gemini_selected" "$effort" "$priority"; then
+        elif [[ $gemini_ok == yes ]]; then
           chosen_engine=gemini
         fi
         ;;
