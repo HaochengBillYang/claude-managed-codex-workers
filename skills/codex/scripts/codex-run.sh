@@ -115,16 +115,28 @@ write_record running null null
 prune_records
 
 # Watchdog: a worker whose event stream stays silent for CODEX_IDLE_TIMEOUT seconds (default
-# 20 min) is stopped and recorded as `stalled`, e.g. after the Mac slept mid-run. Otherwise
+# 20 min of *awake* time) is stopped and recorded as `stalled`; time asleep is not counted. Otherwise
 # a hung worker would hold a THROTTLE/SQUEEZE slot forever.
 mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
 IDLE=${CODEX_IDLE_TIMEOUT:-1200}
 rm -f -- "$BRIEF.stalled"
 (
+  # Count only *awake* silence: each check adds at most two intervals, so time the Mac
+  # spent asleep (one huge gap between checks) does not make the worker look stalled on wake.
+  interval=${CODEX_WATCHDOG_INTERVAL:-30}
+  prev_check=$(date +%s); prev_mtime=$(mtime "$BRIEF.events.jsonl"); silent=0
   while kill -0 "$child_pid" 2>/dev/null; do
-    sleep "${CODEX_WATCHDOG_INTERVAL:-30}"
-    last=$(mtime "$BRIEF.events.jsonl")
-    if [ $(( $(date +%s) - last )) -gt "$IDLE" ]; then
+    sleep "$interval"
+    now=$(date +%s); cur_mtime=$(mtime "$BRIEF.events.jsonl")
+    if [ "$cur_mtime" != "$prev_mtime" ]; then
+      silent=0
+    else
+      step=$(( now - prev_check )); cap=$(( interval * 2 ))
+      [ "$step" -gt "$cap" ] && step=$cap
+      silent=$(( silent + step ))
+    fi
+    prev_check=$now; prev_mtime=$cur_mtime
+    if [ "$silent" -gt "$IDLE" ]; then
       : > "$BRIEF.stalled"; kill -TERM "$child_pid" 2>/dev/null; break
     fi
   done

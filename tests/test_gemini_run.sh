@@ -101,6 +101,30 @@ if [ "$took" -lt 20 ]; then ok "the watchdog stops it well before the stub's 30 
 expect 'a usage limit on stderr is rate_limit'       "$(run_case c limit)"    'failed rate_limit'
 expect 'a quota error in result is rate_limit'       "$(run_case r reslimit)" 'failed rate_limit'
 expect '"quota" in agent_response is not a limit'    "$(run_case e quotaout)" 'failed error'
+
+# Sleep simulation (see test_codex_run.sh): a clock jump must not count as silence.
+stub sleepy '
+echo "{\"event\":\"init\",\"conversation_id\":\"s1\",\"init\":{\"model\":\"gemini-4-hydrogen-low\"}}"
+sleep 4
+echo "{\"event\":\"result\",\"result\":{\"conversation_id\":\"s1\",\"status\":\"SUCCESS\",\"response\":\"ok\\n\"}}"
+exit 0'
+mkdir -p "$TEMP/fakedate"
+cat > "$TEMP/fakedate/date" <<'EOF'
+#!/bin/bash
+if [ "${1:-}" = "+%s" ]; then
+  n=$(( $(cat "$DATE_COUNTER" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$DATE_COUNTER"
+  t=$(/bin/date +%s); [ "$n" -ge 2 ] && t=$(( t + 5000 )); echo "$t"
+else
+  exec /bin/date "$@"
+fi
+EOF
+chmod +x "$TEMP/fakedate/date"
+printf '# brief\n' > "$TEMP/slept.md"
+DATE_COUNTER="$TEMP/date-counter" PATH="$TEMP/fakedate:$PATH" AGY_BIN="$TEMP/bin/sleepy" \
+  CODEX_RUNS_DIR="$TEMP/runs-slept" CODEX_IDLE_TIMEOUT=8 CODEX_WATCHDOG_INTERVAL=1 \
+  "$RUN" low read-only "$TEMP" "$TEMP/slept.md" >/dev/null 2>&1
+expect 'a clock jump (Mac asleep) is not counted as silence' \
+  "$(jq -r '"\(.status) \(.failure)"' "$TEMP/runs-slept"/*.json)" 'done null'
 if ls "$TEMP"/*.stalled >/dev/null 2>&1; then bad 'stall markers left behind'; else ok 'no stall markers left behind'; fi
 
 echo '== gemini-run.sh sandbox mode arguments'

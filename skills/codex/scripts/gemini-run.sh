@@ -129,10 +129,22 @@ mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; 
 IDLE=${CODEX_IDLE_TIMEOUT:-1200}
 rm -f -- "$brief_path.stalled"
 (
+  # Count only *awake* silence: each check adds at most two intervals, so time the Mac
+  # spent asleep (one huge gap between checks) does not make the worker look stalled on wake.
+  interval=${CODEX_WATCHDOG_INTERVAL:-30}
+  prev_check=$(date +%s); prev_mtime=$(mtime "$brief_path.events.jsonl"); silent=0
   while kill -0 "$child_pid" 2>/dev/null; do
-    sleep "${CODEX_WATCHDOG_INTERVAL:-30}"
-    last=$(mtime "$brief_path.events.jsonl")
-    if [ $(( $(date +%s) - last )) -gt "$IDLE" ]; then
+    sleep "$interval"
+    now=$(date +%s); cur_mtime=$(mtime "$brief_path.events.jsonl")
+    if [ "$cur_mtime" != "$prev_mtime" ]; then
+      silent=0
+    else
+      step=$(( now - prev_check )); cap=$(( interval * 2 ))
+      [ "$step" -gt "$cap" ] && step=$cap
+      silent=$(( silent + step ))
+    fi
+    prev_check=$now; prev_mtime=$cur_mtime
+    if [ "$silent" -gt "$IDLE" ]; then
       : > "$brief_path.stalled"; kill -TERM "$child_pid" 2>/dev/null; break
     fi
   done
