@@ -74,7 +74,7 @@ const notified = atom({ plugin: 'codex-workers', key: 'notified' } as const,
 
 async function openPane($: EngineInterface) {
   const opened = await $.ui.open({ id: PANE, title: TITLE })
-  await update($, paneOpen, () => true)
+  await update($, paneOpen, current => sameValue(current, true) ? current : true)
   return opened
 }
 
@@ -538,8 +538,10 @@ export function formatProgress(progress: ProgressInfo | null): string {
 
 /** Derive the single-line activity label for a running GPU worker from its live log tail. */
 export function activityFromLiveLog(tail: string, cutAtStart = false): string | undefined {
-  const progress = formatProgress(parseProgress(tail, cutAtStart))
-  if (progress) return progress
+  return formatProgress(parseProgress(tail, cutAtStart)) || lastLiveLine(tail, cutAtStart)
+}
+
+function lastLiveLine(tail: string, cutAtStart: boolean): string | undefined {
   const lines = tail.split(/\r?\n/)
   for (let index = lines.length - 1; index >= Number(cutAtStart); index -= 1) {
     const raw = lines[index] ?? ''
@@ -763,7 +765,8 @@ async function notifyUsage($: EngineInterface, snapshot: CodexUsage, queued: num
   const { status, advice } = snapshot
   const previous = await read($, notified)
   if (previous.status === status && previous.advice === advice) return
-  await update($, notified, () => ({ status, advice }))
+  const snapshotNotice = { status, advice }
+  await update($, notified, current => sameValue(current, snapshotNotice) ? current : snapshotNotice)
   if (previous.status === 'BLOCKED' && (status === 'OK' || status === 'THROTTLE' || status === 'SQUEEZE') && queued > 0) {
     $.ui.toast(`Codex limit reset: ${queued} queued task(s) ready, ask Claude to drain the queue`)
   }
@@ -857,6 +860,8 @@ async function readWorker(
 
   let activity: string | undefined
   let log: WorkerLog | undefined
+  const livePath = isGpu ? record.live_log : undefined
+  let liveChunk: Awaited<ReturnType<typeof readTail>>
   if (isExpanded) {
     if (isGpu && !logPath) {
       log = { lines: [], earlier: 0, basename: '', waiting: true }
@@ -864,11 +869,9 @@ async function readWorker(
       const chunk = await readTail($, logPath).catch(() => undefined)
       if (chunk) {
         log = logFromTail(record, logPath, chunk.tail, chunk.cutAtStart)
-        if (lostAt === null) {
-          activity = isGpu
-            ? (record.live_log ? activityFromLiveLog(chunk.tail, chunk.cutAtStart) : undefined)
-            : activityFromEvents(chunk.tail, chunk.cutAtStart)
-        }
+        if (lostAt === null && !isGpu) {
+          activity = activityFromEvents(chunk.tail, chunk.cutAtStart)
+        } else if (lostAt === null && livePath) liveChunk = chunk
       } else {
         log = { lines: [], earlier: 0, basename: '' }
       }
@@ -876,12 +879,17 @@ async function readWorker(
       log = { lines: [], earlier: 0, basename: '' }
     }
   } else if (lostAt === null) {
-    if (isGpu && record.live_log) {
-      const chunk = await readTail($, record.live_log).catch(() => undefined)
-      if (chunk) activity = activityFromLiveLog(chunk.tail, chunk.cutAtStart)
+    if (livePath) {
+      liveChunk = await readTail($, livePath).catch(() => undefined)
     } else if (!isGpu && record.events) {
       activity = await readActivity($, record.events).catch(() => undefined)
     }
+  }
+
+  let progress = livePath === previous?.record.live_log ? previous?.progress : undefined
+  if (liveChunk) {
+    progress = parseProgress(liveChunk.tail, liveChunk.cutAtStart)
+    activity = formatProgress(progress) || lastLiveLine(liveChunk.tail, liveChunk.cutAtStart)
   }
 
   return {
@@ -890,6 +898,7 @@ async function readWorker(
     lostAt,
     resultLine: '',
     ...(log ? { log } : {}),
+    ...(progress !== undefined ? { progress } : {}),
   }
 }
 
@@ -898,8 +907,12 @@ function summary(workers: Worker[]): string {
   return running === 0 ? 'done' : running + ' running'
 }
 
+function cleanRowText(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+}
+
 function clip(text: string, columns: number): string {
-  const characters = Array.from(text.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' '))
+  const characters = Array.from(cleanRowText(text))
   if (columns <= 0) return ''
   return characters.length <= columns ? characters.join('') : characters.slice(0, columns - 1).join('') + '…'
 }
@@ -914,6 +927,14 @@ function displayName(record: RunRecord): string {
 }
 
 export function workerRow(worker: Worker, now: number, columns: number, nameWidth: number): string {
+  return workerRowSegments(worker, now, columns, nameWidth).map(segment => segment.text).join('')
+}
+
+const GLYPH_COLORS = {
+  running: 'claude', done: 'success', failed: 'error', killed: 'warning', lost: 'warning',
+} as const
+
+export function workerRowSegments(worker: Worker, now: number, columns: number, nameWidth: number): Segment[] {
   const { record } = worker
   const status = workerStatus(worker)
   const elapsed = formatElapsed(record.started_at, finishedAt(worker) ?? now)
@@ -935,17 +956,43 @@ export function workerRow(worker: Worker, now: number, columns: number, nameWidt
     const effort = record.model ? effortBase + ' · ' + shortModel(record.model) : effortBase
     details = effort + (record.sandbox ? ' · ' + sandbox : '') + '  ' + elapsed
   }
-  return clip('  ' + glyph(status, now) + ' ' + name + padding + details
-    + (activity ? '   ' + activity : ''), columns)
+  const segments: Segment[] = [
+    { text: '  ' },
+    { text: glyph(status, now), color: GLYPH_COLORS[status] },
+    { text: ' ' },
+    { text: name, bold: status === 'running' },
+    { text: padding + cleanRowText(details), dimColor: true },
+  ]
+  if (activity) {
+    const failed = status !== 'running' && status !== 'lost'
+      && (Boolean(record.failure) || (/^exit -?\d+$/.test(activity) && Number(activity.slice(5)) !== 0))
+    segments.push({
+      text: '   ' + cleanRowText(activity),
+      ...(failed ? { color: 'error' } : { dimColor: status !== 'running' }),
+    })
+  }
+  return clipRow(segments, columns)
 }
 
 type UsageColor = 'yellow' | 'red'
-type Segment = LogSegment
+export type Segment = LogSegment
+type PaneElements = Pick<ReturnType<EngineInterface['ui']['resolve']>, 'Box' | 'Text'>
 
-function renderSegments(Text: ReturnType<EngineInterface['ui']['resolve']>['Text'], segments: Segment[]) {
-  return segments.map(({ text, color, dimColor }) => (
-    <Text color={color} dimColor={dimColor} wrap="truncate-end">{text}</Text>
-  ))
+function renderTextSegment(Text: PaneElements['Text'], { text, color, dimColor, bold, inverse }: Segment) {
+  return <Text color={color} dimColor={dimColor} bold={bold} inverse={inverse} wrap="truncate-end">{text}</Text>
+}
+
+function renderSegments({ Box, Text }: PaneElements, segments: Segment[]) {
+  return segments.map(segment => {
+    if (!segment.meter) return renderTextSegment(Text, segment)
+    const { filled, width, color } = segment.meter
+    return (
+      <Box flexDirection="row" width={width} height={1} flexShrink={0}>
+        {filled > 0 && <Box width={filled} height={1} backgroundColor={color} />}
+        {filled < width && <Box width={width - filled} height={1} backgroundColor="subtle" />}
+      </Box>
+    )
+  })
 }
 
 export function percentColor(percent: number | null): UsageColor | undefined {
@@ -970,7 +1017,7 @@ function rowWidth(segments: Segment[]): number {
   return segments.reduce((width, segment) => width + Array.from(segment.text).length, 0)
 }
 
-function clipRow(segments: Segment[], columns: number): Segment[] {
+export function clipRow(segments: Segment[], columns: number): Segment[] {
   if (rowWidth(segments) <= columns) return segments
   if (columns <= 0) return []
   const result: Segment[] = []
@@ -978,7 +1025,11 @@ function clipRow(segments: Segment[], columns: number): Segment[] {
   for (const segment of segments) {
     const characters = Array.from(segment.text)
     if (characters.length > remaining) {
-      result.push({ ...segment, text: characters.slice(0, remaining).join('') + '…' })
+      if (segment.meter) {
+        result.push(characters.length === remaining + 1 ? segment : { text: '…', dimColor: true })
+      } else {
+        result.push({ ...segment, text: characters.slice(0, remaining).join('') + '…' })
+      }
       break
     }
     result.push(segment)
@@ -1125,74 +1176,155 @@ function codexReset(label: string, resets: string): string {
   return parts.length === 4 ? (label === 'wk' ? parts[0] + ' ' : '') + parts[3] : resets
 }
 
-type FooterWindow = { label: string; percent: number | null; reset: string }
+type FooterWindow = { percent: number | null; reset: string }
+type FooterWindows = [fiveHour: FooterWindow, weekly: FooterWindow]
 
-const FOOTER_LABEL_WIDTH = 8
-const FOOTER_INDENT = { text: ' '.repeat(FOOTER_LABEL_WIDTH) }
-const FOOTER_GAP = { text: '   ' }
-const FOOTER_RESET_WIDTH = 17
-const FOOTER_WINDOW_WIDTH = 2 + 1 + 10 + 2 + 4 + 2 + FOOTER_RESET_WIDTH
+const LABEL_WIDTH = 9
+const USAGE_INDENT = { text: ' '.repeat(LABEL_WIDTH) }
+const USAGE_METER_WIDTH = 10
+const USAGE_GAP = { text: '  ' }
+const DIM_DOT = { text: ' · ', dimColor: true }
 
-function windowSegments({ label, percent, reset }: FooterWindow): Segment[] {
-  const barWidth = 10
-  const bounded = percent === null ? null : Math.max(0, Math.min(100, percent))
-  const value = bounded === null ? '—' : Math.round(bounded) + '%'
-  const filled = Math.round((bounded ?? 0) * barWidth / 100)
-  const bar = percent === null ? ' '.repeat(barWidth) : '█'.repeat(filled) + '░'.repeat(barWidth - filled)
-  const resetText = percent !== null && reset ? clip('refills ' + reset, FOOTER_RESET_WIDTH) : ''
+export function meterSegment(percent: number | null, width: number): Segment {
+  const used = Math.max(0, Math.min(100, percent ?? 0))
+  const filled = Math.round(used * width / 100)
+  const color = used >= 90 ? 'error' : used >= 70 ? 'warning' : 'success'
+  return {
+    text: '█'.repeat(filled) + '░'.repeat(width - filled),
+    meter: { filled, width, color },
+  }
+}
+
+function statusChip(status: CodexUsage['status']): Segment[] {
+  if (status === 'OK') return []
+  const color = status === 'BLOCKED' ? 'error' : status === 'UNKNOWN' ? 'inactive' : 'warning'
+  return [{ text: ' ' + status + ' ', color, inverse: true }]
+}
+
+function resetLabel(window: FooterWindow): string {
+  return window.percent !== null && window.reset ? '↻ ' + window.reset : ''
+}
+
+function windowSegments(window: FooterWindow, resetWidth = 0): Segment[] {
+  const { percent } = window
+  const bounded = percent === null ? null : Math.round(Math.max(0, Math.min(100, percent)))
+  const value = percentage(bounded)
+  const reset = resetLabel(window).padEnd(resetWidth)
   return [
-    { text: label + ' ' + bar + '  ' },
-    { text: value.padStart(4), color: percentColor(percent), dimColor: percent === null },
-    { text: '  ' + resetText.padEnd(FOOTER_RESET_WIDTH) },
+    meterSegment(percent, USAGE_METER_WIDTH),
+    { text: value.text.padStart(4), color: percentColor(percent), dimColor: percent === null },
+    ...(reset ? [{ text: ' ' + reset, dimColor: true }] : []),
   ]
 }
 
-function footerHeader(): Segment[] {
-  const gap = rowWidth([FOOTER_GAP])
-  return [
-    FOOTER_INDENT,
-    { text: '5-hour window'.padEnd(FOOTER_WINDOW_WIDTH + gap), dimColor: true },
-    { text: 'weekly window', dimColor: true },
-  ]
+function sectionHeader(label: string, columns: number, right: Segment[] = []): Segment[] {
+  const heading = { text: label, bold: true, dimColor: true }
+  const gap = columns - label.length - rowWidth(right)
+  if (gap < 2) return clipRow([heading, { text: ' ' }, ...right], columns)
+  const rule = ' ' + '─'.repeat(gap - (right.length ? 2 : 1)) + (right.length ? ' ' : '')
+  return [heading, { text: rule, dimColor: true }, ...right]
+}
+
+function workersHeader(workers: Worker[], queued: number, columns: number): Segment[] {
+  const label = 'WORKERS'
+  const counts = countStatuses(workers)
+  const totals = Object.entries(counts).filter(([, count]) => count > 0)
+    .flatMap(([status, count], index): Segment[] => [
+      ...(index > 0 ? [DIM_DOT] : []),
+      {
+        text: count + ' ' + status,
+        ...(status === 'running' || status === 'failed'
+          ? { color: status === 'running' ? 'claude' : 'error' }
+          : { dimColor: true }),
+      },
+    ])
+  if (queued === 0) return sectionHeader(label, columns, totals)
+  const queueCount = { text: '⧗' + queued + ' queued', dimColor: true }
+  const available = columns - label.length - queueCount.text.length - DIM_DOT.text.length - 3
+  const summary = clipRow(totals, available)
+  return sectionHeader(label, columns, [...summary, ...(summary.length ? [DIM_DOT] : []), queueCount])
+}
+
+function usageHeader(columns: number, weeklyColumn: number): Segment[] {
+  const first = '5-hour'
+  const second = 'week'
+  return sectionHeader('USAGE', columns, [
+    { text: first, dimColor: true },
+    { text: ' ' + '─'.repeat(weeklyColumn - LABEL_WIDTH - first.length - 2) + ' ', dimColor: true },
+    { text: second, dimColor: true },
+    { text: ' ' + '─'.repeat(columns - weeklyColumn - second.length - 1), dimColor: true },
+  ])
 }
 
 function codexSpareResetRows(codex: CodexUsage, columns: number): Segment[][] {
   const resets = codex.resets
   if (!resets || resets.count <= 0) return []
-  const count = '└ Codex spare reset ×' + resets.count
+  const count = '↺ ' + resets.count + (resets.count === 1 ? ' spare reset' : ' spare resets')
   const expiry = resets.expires ? ' · expires ' + resets.expires : ''
-  const adviceText = adviceInWords(codex.advice)
-  const color = adviceText ? 'yellow' as const : undefined
-  const oneLine = count + expiry + (adviceText ? ' · ' + adviceText : '')
-  const indent = Array.from(FOOTER_INDENT.text).length
-  if (indent + Array.from(oneLine).length <= columns || !adviceText) {
-    return [clipRow([FOOTER_INDENT, { text: oneLine, color }], columns)]
+  const advice = { text: adviceInWords(codex.advice), color: 'yellow' as const }
+  const base = [USAGE_INDENT, { text: count + expiry, dimColor: true }]
+  const wide = advice.text ? [...base, DIM_DOT, advice] : base
+  if (rowWidth(wide) <= columns || !advice.text) {
+    return [clipRow(wide, columns)]
   }
-  // Narrow pane: keep the count line whole and give the advice its own line.
   return [
-    clipRow([FOOTER_INDENT, { text: count + expiry, color }], columns),
-    clipRow([FOOTER_INDENT, { text: adviceText, color }], columns),
+    clipRow(base, columns),
+    clipRow([USAGE_INDENT, advice], columns),
   ]
 }
 
-function footerRows(
-  label: string, windows: FooterWindow[], tail: Segment[], columns: number,
+function usageFooterRows(
+  claude: ClaudeUsage, codex: CodexUsage, gemini: CodexUsage | null, nowMs: number, columns: number,
 ): Segment[][] {
-  const cells = windows.map(windowSegments)
-  const wide = [
-    { text: label.padEnd(FOOTER_LABEL_WIDTH) },
-    ...cells.flatMap(cell => [...cell, FOOTER_GAP]),
-    ...tail,
+  const claudeWindow = (window: ClaudeUsageWindow | null): FooterWindow => ({
+    percent: window?.percent ?? null, reset: formatClaudeReset(window?.resetsAt ?? null, nowMs),
+  })
+  const codexWindow = (window: UsageWindow | null, label: '5h' | 'wk'): FooterWindow => ({
+    percent: window?.percent ?? null, reset: codexReset(label, window?.resets ?? ''),
+  })
+  const usageWindows = (snapshot: CodexUsage): FooterWindows => [
+    codexWindow(snapshot.fiveHour, '5h'), codexWindow(snapshot.weekly, 'wk'),
   ]
-  if (rowWidth(wide) <= columns) return [wide]
+  const claudeWindows: FooterWindows = [claudeWindow(claude.fiveHour), claudeWindow(claude.weekly)]
+  const providers: { label: string; windows: FooterWindows; tail: Segment[]; extra?: Segment[][] }[] = [
+    { label: 'Claude', windows: claudeWindows, tail: [
+      { text: 'ctx ', dimColor: true }, { ...percentage(claude.contextPercent), dimColor: true },
+    ] },
+    { label: 'Codex', windows: usageWindows(codex), tail: statusChip(codex.status), extra: codexSpareResetRows(codex, columns) },
+    ...(gemini ? [{ label: 'Gemini', windows: usageWindows(gemini), tail: statusChip(gemini.status) }] : []),
+  ]
+  const resetWidth = (index: 0 | 1, minimum: number) => Math.max(minimum, ...providers.map(provider =>
+    Array.from(resetLabel(provider.windows[index])).length))
+  const fiveHourResetWidth = resetWidth(0, 7)
+  const weeklyResetWidth = resetWidth(1, 11)
+  const weeklyColumn = LABEL_WIDTH + rowWidth(windowSegments(claudeWindows[0], fiveHourResetWidth)) + USAGE_GAP.text.length
+  const wide = providers.map(({ label, windows: [fiveHour, weekly], tail, extra }) => ({
+    row: [
+      { text: label.padEnd(LABEL_WIDTH) },
+      ...windowSegments(fiveHour, fiveHourResetWidth),
+      USAGE_GAP,
+      ...windowSegments(weekly, tail.length ? weeklyResetWidth : 0),
+      ...(tail.length ? [{ text: ' ' }, ...tail] : []),
+    ],
+    extra,
+  }))
+  if (wide.every(({ row }) => rowWidth(row) <= columns)) {
+    return [usageHeader(columns, weeklyColumn), ...wide.flatMap(({ row, extra }) => [row, ...(extra ?? [])])]
+  }
   return [
-    clipRow([{ text: label }], columns),
-    ...[...cells, tail].map(part => clipRow([FOOTER_INDENT, ...part], columns)),
+    sectionHeader('USAGE', columns),
+    ...providers.flatMap(({ label, windows, tail, extra }) => [
+      clipRow([{ text: label }], columns),
+      ...windows.map((window, index) => clipRow([
+        USAGE_INDENT, { text: index === 0 ? '5h ' : 'wk ', dimColor: true }, ...windowSegments(window),
+      ], columns)),
+      ...(tail.length ? [clipRow([USAGE_INDENT, ...tail], columns)] : []),
+      ...(extra ?? []),
+    ]),
   ]
 }
 
-const COMPUTE_LABEL_WIDTH = 13
-const COMPUTE_LEFT_WIDTH = 14
+const COMPUTE_INDENT = { text: ' '.repeat(8) }
 
 function finiteNum(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
@@ -1288,26 +1420,23 @@ function formatTpuName(tpu: string): string {
   return match ? 'TPU v' + match[1] + 'e' : 'TPU ' + tpu
 }
 
-function joinParts(parts: Segment[][]): Segment[] {
-  return parts.flatMap((part, index) => index === 0 ? part : [{ text: ' · ' }, ...part])
-}
-
-function wrapComputeParts(label: string, parts: Segment[][], columns: number): Segment[][] {
+function wrapComputeParts(label: Segment[], parts: Segment[][], columns: number, separator: Segment = DIM_DOT): Segment[][] {
   if (parts.length === 0) return []
-  const wide: Segment[] = [{ text: label.padEnd(COMPUTE_LABEL_WIDTH) }, ...joinParts(parts)]
+  const labelGap = Math.max(1, LABEL_WIDTH - rowWidth(label))
+  const wide = [
+    ...label, { text: ' '.repeat(labelGap) },
+    ...parts.flatMap((part, index) => index === 0 ? part : [separator, ...part]),
+  ]
   if (rowWidth(wide) <= columns) return [wide]
-  const rows: Segment[][] = [clipRow([{ text: label }], columns)]
-  let current: Segment[] = [FOOTER_INDENT]
-  let currentWidth = rowWidth(current)
+  const rows = [clipRow(label, columns)]
+  let current: Segment[] = [COMPUTE_INDENT]
+  const separatorWidth = rowWidth([separator])
   for (const part of parts) {
-    const partWidth = rowWidth(part)
-    if (current.length > 1 && currentWidth + 3 + partWidth <= columns) {
-      current.push({ text: ' · ' }, ...part)
-      currentWidth += 3 + partWidth
+    if (current.length > 1 && rowWidth(current) + separatorWidth + rowWidth(part) <= columns) {
+      current.push(separator, ...part)
     } else {
       if (current.length > 1) rows.push(clipRow(current, columns))
-      current = [FOOTER_INDENT, ...part]
-      currentWidth = rowWidth(current)
+      current = [COMPUTE_INDENT, ...part]
     }
   }
   if (current.length > 1) rows.push(clipRow(current, columns))
@@ -1316,49 +1445,32 @@ function wrapComputeParts(label: string, parts: Segment[][], columns: number): S
 
 function kaggleRows(kaggle: KaggleCompute, nowMs: number, columns: number): Segment[][] {
   if ('error' in kaggle) {
-    return [clipRow([{ text: 'Kaggle'.padEnd(COMPUTE_LABEL_WIDTH), dimColor: true }, { text: 'unavailable', dimColor: true }], columns)]
+    return [unavailableComputeRow('Kaggle', columns)]
   }
-  const entries: [string, KaggleQuotaWindow, 'OK' | 'THROTTLE' | 'BLOCKED' | undefined][] = [
-    ['Kaggle GPU', kaggle.gpu, kaggle.status],
-    ...(kaggle.tpu ? [['Kaggle TPU', kaggle.tpu, undefined] as [string, KaggleQuotaWindow, undefined]] : []),
+  const entries: (readonly [string, KaggleQuotaWindow, 'OK' | 'THROTTLE' | 'BLOCKED'])[] = [
+    ['GPU', kaggle.gpu, kaggle.status],
+    ...(kaggle.tpu ? [['TPU', kaggle.tpu, 'OK'] as const] : []),
   ]
-  return entries.flatMap(([label, win, status]) => {
+  return entries.flatMap(([label, win, status], index) => {
     const usedHours = win.used_h !== null ? win.used_h
       : win.total_h !== null ? Math.max(0, win.total_h - win.remaining_h) : null
     const usedPct = usedHours !== null && win.total_h !== null && win.total_h > 0
       ? (usedHours / win.total_h) * 100
       : null
-    const quotaColor = percentColor(usedPct)
-    const quotaText = win.total_h !== null
-      ? formatHours(win.remaining_h) + '/' + formatHours(win.total_h) + ' h'
-      : formatHours(win.remaining_h) + ' h'
+    const quotaText = formatHours(win.remaining_h)
+      + (win.total_h === null ? '' : ' of ' + formatHours(win.total_h)) + ' h left'
     const refillText = formatClaudeReset(win.refresh_at, nowMs)
-    const labelColor = status ? statusColor(status) : undefined
-    const statusSeg: Segment[] = status && status !== 'OK'
-      ? [{ text: '  ' + status, color: statusColor(status) }]
-      : []
-    const wide: Segment[] = [
-      { text: label.padEnd(COMPUTE_LABEL_WIDTH), color: labelColor },
-      { text: quotaText.padEnd(COMPUTE_LEFT_WIDTH), color: quotaColor },
-      ...(refillText ? [{ text: refillText }] : []),
-      ...statusSeg,
-    ]
-    if (rowWidth(wide) <= columns) return [wide]
-    const stacked: Segment[] = [
-      FOOTER_INDENT,
-      { text: quotaText, color: quotaColor },
-      ...(refillText ? [{ text: '  refills ' + refillText }] : []),
-      ...statusSeg,
-    ]
-    if (rowWidth(stacked) <= columns) {
-      return [clipRow([{ text: label, color: labelColor }], columns), stacked]
-    }
-    return [
-      clipRow([{ text: label, color: labelColor }], columns),
-      clipRow([FOOTER_INDENT, { text: quotaText, color: quotaColor }, ...statusSeg], columns),
-      ...(refillText ? [clipRow([FOOTER_INDENT, { text: 'refills ' + refillText }], columns)] : []),
-    ]
+    const name = [{ text: (index === 0 ? 'Kaggle' : '').padEnd(LABEL_WIDTH) }, { text: label, dimColor: true }]
+    const parts: Segment[][] = [[meterSegment(usedPct, 8), { text: ' ' + quotaText, color: percentColor(usedPct) }]]
+    if (refillText) parts.push([{ text: '↻ ' + refillText, dimColor: true }])
+    const chip = statusChip(status)
+    if (chip.length) parts.push(chip)
+    return wrapComputeParts(name, parts, columns, { text: ' ' })
   })
+}
+
+function unavailableComputeRow(label: string, columns: number): Segment[] {
+  return clipRow([{ text: label.padEnd(LABEL_WIDTH), dimColor: true }, { text: 'unavailable', dimColor: true }], columns)
 }
 
 export function computeFooterRows(
@@ -1366,29 +1478,13 @@ export function computeFooterRows(
 ): Segment[][] {
   if (!snapshot) return []
   const stale = nowMs / 1000 - snapshot.fetched_at > COMPUTE_STALE_SECONDS
-  const hasKaggleQuota = snapshot.kaggle !== undefined && !('error' in snapshot.kaggle)
-  const staleSeg: Segment[] = stale ? [{ text: '  stale', color: 'yellow' }] : []
-  const wideHeader: Segment[] = hasKaggleQuota
-    ? [
-        { text: 'Compute'.padEnd(COMPUTE_LABEL_WIDTH) },
-        { text: 'left'.padEnd(COMPUTE_LEFT_WIDTH), dimColor: true },
-        { text: 'refills', dimColor: true },
-        ...staleSeg,
-      ]
-    : [{ text: 'Compute' }, ...staleSeg]
-  const kRows = snapshot.kaggle ? kaggleRows(snapshot.kaggle, nowMs, columns) : []
-  // Column labels only make sense when the Kaggle rows are laid out in columns (one wide
-  // row each: label + values). Stacked rows start with a lone label segment.
-  const kaggleInColumns = kRows.length > 0 && kRows.every(row => row.length > 1 && row[0] !== FOOTER_INDENT)
-  const header = hasKaggleQuota && kaggleInColumns && rowWidth(wideHeader) <= columns
-    ? wideHeader
-    : clipRow([{ text: 'Compute' }, ...staleSeg], columns)
-
-  const rows: Segment[][] = [header, ...kRows]
+  const staleSeg: Segment[] = stale ? [{ text: 'stale', color: 'yellow' }] : []
+  const rows: Segment[][] = [sectionHeader('COMPUTE', columns, staleSeg)]
+  if (snapshot.kaggle) rows.push(...kaggleRows(snapshot.kaggle, nowMs, columns))
 
   if (snapshot.colab) {
     if ('error' in snapshot.colab) {
-      rows.push(clipRow([{ text: 'Colab'.padEnd(COMPUTE_LABEL_WIDTH), dimColor: true }, { text: 'unavailable', dimColor: true }], columns))
+      rows.push(unavailableComputeRow('Colab', columns))
     } else {
       const c = snapshot.colab
       const parts: Segment[][] = []
@@ -1401,22 +1497,26 @@ export function computeFooterRows(
       if (typeof c.active_sessions === 'number') {
         parts.push([{ text: c.active_sessions === 1 ? '1 session' : c.active_sessions + ' sessions' }])
       }
-      rows.push(...wrapComputeParts('Colab', parts, columns))
+      rows.push(...wrapComputeParts([{ text: 'Colab' }], parts, columns))
     }
   }
 
   if (snapshot.local) {
     if ('error' in snapshot.local) {
-      rows.push(clipRow([{ text: 'Local'.padEnd(COMPUTE_LABEL_WIDTH), dimColor: true }, { text: 'unavailable', dimColor: true }], columns))
+      rows.push(unavailableComputeRow('Local', columns))
     } else {
       const l = snapshot.local
       const label = l.note?.includes('Apple') ? 'This Mac' : 'Local'
       const parts: Segment[][] = [
-        [{ text: 'CPU ' }, { text: Math.round(l.cpu_pct) + '%', color: percentColor(l.cpu_pct) }, { text: ' of ' + l.cpus }],
-        [{ text: 'RAM ' }, { text: Math.round(l.mem_used_pct) + '%', color: percentColor(l.mem_used_pct) }],
-        [{ text: l.cuda ? 'CUDA' : 'no CUDA' }],
+        [
+          { text: 'CPU ', dimColor: true }, meterSegment(l.cpu_pct, 5),
+          { text: ' ' + Math.round(l.cpu_pct) + '%', color: percentColor(l.cpu_pct) }, { text: ' of ' + l.cpus, dimColor: true },
+        ],
+        [{ text: 'RAM ', dimColor: true }, meterSegment(l.mem_used_pct, 5),
+          { text: ' ' + Math.round(l.mem_used_pct) + '%', color: percentColor(l.mem_used_pct) }],
+        [{ text: l.cuda ? 'CUDA' : 'no CUDA', dimColor: true }],
       ]
-      rows.push(...wrapComputeParts(label, parts, columns))
+      rows.push(...wrapComputeParts([{ text: label }], parts, columns))
     }
   }
 
@@ -1507,7 +1607,7 @@ async function refreshClaudeUsage($: EngineInterface, getMeasurement: () => numb
     const snapshot = extractClaudeUsage(await $.session.usage())
     // A measurement may arrive while the snapshot is in flight.
     if (before !== getMeasurement()) return
-    await update($, claudeUsage, current => before === getMeasurement() && !sameValue(current, snapshot) ? snapshot : current)
+    await update($, claudeUsage, current => before !== getMeasurement() || sameValue(current, snapshot) ? current : snapshot)
     await writeClaudeUsageFile($, usageFile, snapshot)
   } catch {
     // Keep the last snapshot until a measure event or the next refresh.
@@ -1521,7 +1621,7 @@ export const register: Register = on => {
   on('session.measure', async ($, e, next) => {
     const observed = ++measurement
     const snapshot = extractClaudeUsage(e)
-    await update($, claudeUsage, current => observed === measurement && !sameValue(current, snapshot) ? snapshot : current).catch(() => {})
+    await update($, claudeUsage, current => observed !== measurement || sameValue(current, snapshot) ? current : snapshot).catch(() => {})
     if (observed === measurement) await writeClaudeUsageFile($, usageFile, snapshot)
     return next(e)
   })
@@ -1539,7 +1639,7 @@ export const register: Register = on => {
     }
     const manifest = await readJson(path => $.fs.read(path), $.plugin.root + '/.claude-plugin/plugin.json')
     const loaded = version(manifest?.version)
-    await update($, drift, () => null).catch(() => {})
+    await update($, drift, current => sameValue(current, null) ? current : null).catch(() => {})
     let lastDriftCheck = -Infinity
     await $.command.register({ name: 'codex-workers', description: 'Toggle the Codex workers pane' })
     let lastClaudeUsage = (await $.clock.now()) / 1000
@@ -1603,7 +1703,7 @@ export const register: Register = on => {
           lastDriftCheck = now
           const detected = await detectDrift(path => $.fs.read(path), home, loaded)
           // Keep a detected update visible until the plugin reloads.
-          if (detected) await update($, drift, () => detected).catch(() => {})
+          if (detected) await update($, drift, current => sameValue(current, detected) ? current : detected).catch(() => {})
         }
         if (now - lastClaudeUsage >= 30) {
           lastClaudeUsage = now
@@ -1612,7 +1712,8 @@ export const register: Register = on => {
         if (queueDir && now - lastQueue >= QUEUE_INTERVAL) {
           lastQueue = now
           queued = await countQueued($, queueDir)
-          await update($, queue, current => current.queued === queued ? current : { queued })
+          const snapshot = { queued }
+          await update($, queue, current => sameValue(current, snapshot) ? current : snapshot)
         }
         if (!RUNS_DIR) return
         const previous = await read($, runs)
@@ -1645,10 +1746,15 @@ export const register: Register = on => {
         })
         // Idle and unchanged: keep the current value, so the pane is not redrawn every second.
         // Running workers need the new `now` (spinner, elapsed time).
-        await update($, runs, current => !workers.some(worker => worker.record.status === 'running')
-          && sameValue(current.workers, workers) ? current : { now, workers })
+        const snapshot = { now, workers }
+        const hasRunningRecord = workers.some(worker => worker.record.status === 'running')
+        await update($, runs, current =>
+          (!hasRunningRecord || current.now === now) && sameValue(current.workers, workers) ? current : snapshot)
         if (pruneExpanded(expandedIds, workers).length !== expandedIds.length) {
-          await update($, expanded, current => pruneExpanded(current, workers))
+          await update($, expanded, current => {
+            const ids = pruneExpanded(current, workers)
+            return sameValue(current, ids) ? current : ids
+          })
         }
         void refreshUsage(now)
         void refreshCompute(now)
@@ -1656,7 +1762,10 @@ export const register: Register = on => {
           await openPane($)
         }
         const unseen = workers.map(worker => worker.record.id).filter(id => !known.has(id))
-        if (unseen.length) await update($, seenIds, ids => [...new Set([...ids, ...unseen])])
+        if (unseen.length) await update($, seenIds, current => {
+          const ids = [...new Set([...current, ...unseen])]
+          return sameValue(current, ids) ? current : ids
+        })
       } catch {
         // A failed host call leaves the next tick free to try again.
       } finally {
@@ -1680,47 +1789,27 @@ export const register: Register = on => {
 
   on('ui.close', { id: 'codex-workers' }, async ($, e, next) => {
     const result = await next(e)
-    await update($, paneOpen, () => false)
+    await update($, paneOpen, current => sameValue(current, false) ? current : false)
     return result
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button } = $.ui.resolve(e)
+    const { Box, Text, Button, Progress } = $.ui.resolve(e)
     const [{ workers, now, codex, gemini, claude, versionDrift, queued, compute: computeSnapshot, expandedIds }, nowMs] = await Promise.all([
       readRenderState($), $.clock.now(),
     ])
     const groups = groupWorkers(workers, now)
-    const visibleIds = groups.flatMap(group => group.workers.map(worker => worker.record.id))
+    const visibleWorkers = groups.flatMap(group => group.workers)
+    const visibleIds = visibleWorkers.map(worker => worker.record.id)
     const expandedSet = new Set(expandedIds)
     const allExpanded = visibleIds.length > 0 && visibleIds.every(id => expandedSet.has(id))
     const columns = e.props.bodyColumns
     const focused = e.props.isFocused === true
-    const longestName = Math.max(1, ...groups.flatMap(group =>
-      group.workers.map(worker => Array.from(displayName(worker.record)).length)))
+    const longestName = Math.max(1, ...visibleWorkers.map(worker => Array.from(displayName(worker.record)).length))
     const nameWidth = Math.max(1, Math.min(14, longestName, columns - 25))
-    const claudeWindows = ([['5h', claude.fiveHour], ['wk', claude.weekly]] as const).map(([label, window]) => ({
-      label, percent: window?.percent ?? null, reset: formatClaudeReset(window?.resetsAt ?? null, nowMs),
-    }))
-    const usageWindows = (snapshot: CodexUsage) =>
-      ([['5h', snapshot.fiveHour], ['wk', snapshot.weekly]] as const).map(([label, window]) => ({
-        label, percent: window?.percent ?? null, reset: codexReset(label, window?.resets ?? ''),
-      }))
-    const claudeRows = footerRows('Claude', claudeWindows, [{ text: 'ctx ' }, percentage(claude.contextPercent)], columns)
-    const codexRows = footerRows('Codex', usageWindows(codex), [{ text: codex.status, color: statusColor(codex.status) }], columns)
-    const geminiRows = gemini
-      ? footerRows('Gemini', usageWindows(gemini), [{ text: gemini.status, color: statusColor(gemini.status) }], columns)
-      : []
-    const isWide = [claudeRows, codexRows, geminiRows].some(rows => rows.length === 1)
-    const footer: Segment[][] = [
-      ...(isWide ? [clipRow(footerHeader(), columns)] : []),
-      ...claudeRows,
-      ...codexRows,
-      ...codexSpareResetRows(codex, columns),
-      ...geminiRows,
+    const footer = [
+      ...usageFooterRows(claude, codex, gemini, nowMs, columns),
       ...computeFooterRows(computeSnapshot, nowMs, columns),
-      ...(queued > 0
-        ? [clipRow([{ text: 'Queue'.padEnd(FOOTER_LABEL_WIDTH) }, { text: '⧗' + queued + ' waiting' }], columns)]
-        : []),
     ]
     return (
       <Box flexDirection="column">
@@ -1729,50 +1818,68 @@ export const register: Register = on => {
             {`codex-workers ${versionDrift.loaded} loaded, ${versionDrift.installed} installed — run /reload-plugins`}
           </Text>
         )}
-        {visibleIds.length > 0 && (focused ? (
-          <Button
-            key="expand-all"
-            plain
-            label={clip(allExpanded ? '▾ collapse all' : '▸ expand all', columns)}
-            onPress={() => update($, expanded, () => allExpanded ? [] : visibleIds)}
-          />
-        ) : (
-          <Text dimColor wrap="truncate-end">{clip('click or ctrl+x tab, then a row to expand its log', columns)}</Text>
-        ))}
+        <Box flexDirection="row">
+          {renderSegments({ Box, Text }, workersHeader(visibleWorkers, queued, columns))}
+        </Box>
         {groups.length === 0 && <Text dimColor>No Codex workers yet.</Text>}
         {groups.map(group => {
           const count = group.workers.length
           const stats = count + (count === 1 ? ' worker · ' : ' workers · ') + summary(group.workers)
-          const batch = clip('▸ ' + group.batch, Math.max(3, columns - stats.length - 2))
+          const batch = clip(group.batch, Math.max(3, columns - stats.length - 2))
           const gap = Math.max(2, columns - Array.from(batch).length - stats.length)
+          const batchRow = clipRow([{ text: batch, bold: true }, { text: ' '.repeat(gap) + stats, dimColor: true }], columns)
           return (
             <Box flexDirection="column">
-              <Text bold wrap="truncate-end">{clip(batch + ' '.repeat(gap) + stats, columns)}</Text>
+              <Text wrap="truncate-end">{batchRow.map(segment => renderTextSegment(Text, segment))}</Text>
               {group.workers.map(worker => {
                 const id = worker.record.id
                 const isExpanded = expandedSet.has(id)
-                const row = workerRow(worker, now, Math.max(0, columns - 2), nameWidth)
                 const toggleGlyph = isExpanded ? '▾ ' : '▸ '
-                const label = clip('  ' + toggleGlyph + (row.startsWith('  ') ? row.slice(2) : row), columns)
+                const row = clipRow([
+                  { text: '  ' }, { text: toggleGlyph, dimColor: true },
+                  ...workerRowSegments(worker, now, columns, nameWidth).slice(1),
+                ], columns)
+                const rowText = <Text wrap="truncate-end">{row.map(segment => renderTextSegment(Text, segment))}</Text>
+                const progress = columns >= 40 && workerStatus(worker) === 'running' && isGpuEngine(worker.record.engine)
+                  ? worker.progress : undefined
+                const done = progress?.done ?? null
+                const total = progress?.total ?? null
+                const valueText = `${done}/${total}`
                 return (
                   <Box flexDirection="column">
-                    {/* Buttons only while the pane is focused: unfocused it draws plain rows (as 0.2.12),
-                        which keeps periodic redraws from flashing the screen (owner report, 0.2.13). */}
+                    {/* Unfocused rows stay plain to avoid flashing during periodic redraws. */}
                     {focused ? (
                       <Button
                         key={id}
                         plain
-                        onPress={() => update($, expanded, ids => toggleId(ids, id))}
+                        onPress={() => update($, expanded, current => {
+                          const ids = toggleId(current, id)
+                          return sameValue(current, ids) ? current : ids
+                        })}
                       >
-                        {/* A Text child keeps the row's look (finished rows dim) and stays findable. */}
-                        <Text wrap="truncate-end" dimColor={workerStatus(worker) !== 'running'}>{label}</Text>
+                        {rowText}
                       </Button>
-                    ) : (
-                      <Text wrap="truncate-end" dimColor={workerStatus(worker) !== 'running'}>{label}</Text>
+                    ) : rowText}
+                    {done !== null && total !== null && (
+                      <Box flexDirection="row" paddingLeft={5} height={1} overflow="hidden">
+                        {/* The terminal Progress draws its caption above the track. Keep the track on a single row. */}
+                        <Box flexDirection="column" justifyContent="flex-end" width={22} height={1} overflow="hidden">
+                          <Box flexShrink={0}>
+                            <Progress
+                              label={progress?.stage || worker.record.name.trim() || id}
+                              value={done}
+                              max={total}
+                              valueText={valueText}
+                              color="claude"
+                            />
+                          </Box>
+                        </Box>
+                        <Text dimColor wrap="truncate-end">{'  ' + valueText}</Text>
+                      </Box>
                     )}
                     {isExpanded && expandedLogRows(worker, now, columns).map(logRow => (
                       <Box flexDirection="row">
-                        {renderSegments(Text, logRow)}
+                        {logRow.map(segment => renderTextSegment(Text, segment))}
                       </Box>
                     ))}
                   </Box>
@@ -1781,10 +1888,22 @@ export const register: Register = on => {
             </Box>
           )
         })}
-        <Text dimColor>{'─'.repeat(columns)}</Text>
+        {visibleIds.length > 0 && (focused ? (
+          <Button
+            key="expand-all"
+            plain
+            label={clip(allExpanded ? '▾ collapse all' : '▸ expand all', columns)}
+            onPress={() => update($, expanded, current => {
+              const ids = allExpanded ? [] : visibleIds
+              return sameValue(current, ids) ? current : ids
+            })}
+          />
+        ) : (
+          <Text dimColor wrap="truncate-end">{clip('click the pane (ctrl+x tab), then a row to expand its log', columns)}</Text>
+        ))}
         {footer.map(row => (
           <Box flexDirection="row">
-            {renderSegments(Text, row)}
+            {renderSegments({ Box, Text }, row)}
           </Box>
         ))}
       </Box>
@@ -1798,7 +1917,7 @@ export const register: Register = on => {
     const row = layoutBand(workers, now, claude, codex, e.props.bodyColumns, versionDrift, queued, gemini)
     return (
       <Box flexDirection="row">
-        {renderSegments(Text, row)}
+        {row.map(segment => renderTextSegment(Text, segment))}
       </Box>
     )
   })

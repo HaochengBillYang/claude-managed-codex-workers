@@ -7,6 +7,7 @@ import {
   applyLiveness,
   bandCounts,
   claudeUsageFile,
+  clipRow,
   codexLogEntries,
   colabLogEntries,
   computeFooterRows,
@@ -17,6 +18,7 @@ import {
   isNewerVersion,
   kaggleLogEntries,
   logFromTail,
+  meterSegment,
   pruneExpanded,
   sameValue,
   toggleId,
@@ -34,6 +36,7 @@ import {
   percentColor,
   shortModel,
   workerRow,
+  workerRowSegments,
   workerStatus,
 } from './register'
 import type { ComputeUsage, RunRecord, Worker } from '../types'
@@ -713,46 +716,58 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
     }
     throw new Error('Missing pane row ' + text)
   }
-  expect(await waitForRow(/THROTTLE/)).toBe('THROTTLE')
+  expect(await waitForRow(/THROTTLE/)).toBe(' THROTTLE ')
   expect(await waitForRow(/\$ ls/)).toMatch(/impl.*low · ws.*13:20/)
-  const headerRow = (await paneUi.find({ type: 'Box', text: /^ {8}5-hour window/ }))?.text ?? ''
-  const claudeRow = (await paneUi.find({ type: 'Box', text: /^Claude {2}5h/ }))?.text ?? ''
-  const codexRow = (await paneUi.find({ type: 'Box', text: /^Codex {3}5h/ }))?.text ?? ''
-  const resetsRow = '        └ Codex spare reset ×2 · expires Tue Dec 01 · redeem before expiry'
-  expect(claudeRow).toMatch(/^Claude  5h █{7}░{3}   70%  refills \d{2}:\d{2} {7}wk █{9}░   90%  refills [A-Za-z]{3} \d{2}:\d{2}   ctx 91%$/)
-  expect(codexRow).toBe('Codex   5h █░░░░░░░░░    9%  refills 23:10       wk ██░░░░░░░░   16%  refills Tue 14:49   THROTTLE')
-  expect(headerRow.indexOf('5-hour window')).toBe(claudeRow.indexOf('5h'))
-  expect(headerRow.indexOf('weekly window')).toBe(claudeRow.indexOf('wk'))
-  expect((await paneUi.find({ type: 'Text', text: /^5-hour window/ }))?.props.dimColor).toBe(true)
-  expect((await paneUi.find({ type: 'Text', text: /^weekly window$/ }))?.props.dimColor).toBe(true)
-  for (const column of ['5h', 'wk']) {
-    expect(claudeRow.indexOf(column)).toBe(codexRow.indexOf(column))
-  }
+  const headerRow = (await paneUi.find({ type: 'Box', text: /^USAGE ─+ 5-hour ─+ week ─+$/ }))?.text ?? ''
+  const claudeRow = (await paneUi.find({ type: 'Box', text: /^Claude {3}/ }))?.text ?? ''
+  const codexRow = (await paneUi.find({ type: 'Box', text: /^Codex {4}/ }))?.text ?? ''
+  const resetsRow = '         ↺ 2 spare resets · expires Tue Dec 01 · redeem before expiry'
+  // Meter cells are background-only Boxes and do not appear in the engine's text query.
+  expect(claudeRow).toMatch(/^Claude {4}70% ↻ \d{2}:\d{2} {3}90% ↻ [A-Za-z]{3} \d{2}:\d{2} ctx 91%$/)
+  expect(codexRow).toBe('Codex      9% ↻ 23:10   16% ↻ Tue 14:49  THROTTLE ')
+  expect(headerRow.indexOf('5-hour')).toBe(claudeRow.indexOf('%') - 3)
+  expect(headerRow.indexOf('week')).toBe(claudeRow.indexOf('%', claudeRow.indexOf('%') + 1) - 3 + 10)
+  expect((await paneUi.find({ type: 'Text', text: /^5-hour$/ }))?.props.dimColor).toBe(true)
+  expect((await paneUi.find({ type: 'Text', text: /^week$/ }))?.props.dimColor).toBe(true)
   expect(claudeRow.indexOf('%')).toBe(codexRow.indexOf('%'))
-  expect(claudeRow.indexOf('%', claudeRow.indexOf('wk'))).toBe(codexRow.lastIndexOf('%'))
-  expect((await paneUi.find({ type: 'Box', text: /^ {8}└/ }))?.text).toBe(resetsRow)
-  expect((await paneUi.find({ type: 'Box', text: /^Queue {3}⧗/ }))?.text).toBe('Queue   ⧗3 waiting')
+  expect(claudeRow.indexOf('%', claudeRow.indexOf('%') + 1)).toBe(codexRow.lastIndexOf('%'))
+  expect((await paneUi.find({ type: 'Box', text: /^ {9}↺/ }))?.text).toBe(resetsRow)
+  expect((await paneUi.find({ type: 'Box', text: /^WORKERS ─+ 1 running · ⧗3 queued$/ }))?.text.length).toBe(120)
+  expect((await paneUi.find({ type: 'Text', text: /^WORKERS$/ }))?.props.bold).toBe(true)
+  expect((await paneUi.find({ type: 'Text', text: /^1 running$/ }))?.props.color).toBe('claude')
+  expect((await paneUi.findAll({ type: 'Box' })).filter(item => item.props.backgroundColor)
+    .map(item => [item.props.width, item.props.height, item.props.backgroundColor])).toEqual([
+    [7, 1, 'warning'], [3, 1, 'subtle'], [9, 1, 'error'], [1, 1, 'subtle'],
+    [1, 1, 'success'], [9, 1, 'subtle'], [2, 1, 'success'], [8, 1, 'subtle'],
+  ])
   expect(toasts).toEqual(['Codex: redeem before expiry (↺2 banked)'])
   expect(queueReads).toBe(1)
-  expect((await paneUi.find({ type: 'Text', text: /^└ Codex spare reset ×2/ }))?.props.color).toBe('yellow')
+  expect((await paneUi.find({ type: 'Text', text: /^↺ 2 spare resets/ }))?.props.dimColor).toBe(true)
+  expect((await paneUi.find({ type: 'Text', text: /^redeem before expiry$/ }))?.props.color).toBe('yellow')
   expect((await paneUi.find({ type: 'Text', text: /^ 70%$/ }))?.props.color).toBe('yellow')
-  expect((await paneUi.find({ type: 'Text', text: /^THROTTLE$/ }))?.props.color).toBe('yellow')
+  const throttle = await paneUi.find({ type: 'Text', text: /^ THROTTLE $/ })
+  expect(throttle?.props.color).toBe('warning')
+  expect(throttle?.props.inverse).toBe(true)
   expect((await paneUi.find({ type: 'Text', text: /^ 90%$/ }))?.props.color).toBe('red')
 
+  await paneUi.redraw({ ...pane.props, bodyColumns: 70 })
+  expect((await paneUi.find({ type: 'Box', text: /^USAGE ─+ 5-hour ─+ week ─+$/ }))?.text.length).toBe(70)
+  expect((await paneUi.find({ type: 'Box', text: /^Codex {4}/ }))?.text).toBe(codexRow)
   await paneUi.redraw({ ...pane.props, bodyColumns: 60 })
-  expect(await paneUi.find({ type: 'Box', text: /^ {8}5-hour window/ })).toBe(undefined)
-  const stackedRows = await paneUi.findAll({ type: 'Box', text: /^(?:Claude|Codex)$|^ {8}(?:5h|wk|ctx|THROTTLE|└|redeem)/ })
+  expect((await paneUi.find({ type: 'Box', text: /^USAGE ─+$/ }))?.text.length).toBe(60)
+  expect(await paneUi.find({ type: 'Text', text: /^5-hour$|^week$/ })).toBe(undefined)
+  const stackedRows = await paneUi.findAll({ type: 'Box', text: /^(?:Claude|Codex)$|^ {9}(?:5h|wk|ctx| THROTTLE|↺|redeem)/ })
   expect(stackedRows.map(row => row.text)).toEqual([
     'Claude',
-    '        ' + claudeRow.slice(8, 46),
-    '        ' + claudeRow.slice(49, 87),
-    '        ctx 91%',
+    '         5h ' + claudeRow.slice(9, 21),
+    '         wk ' + claudeRow.slice(23, 39),
+    '         ctx 91%',
     'Codex',
-    '        ' + codexRow.slice(8, 46),
-    '        ' + codexRow.slice(49, 87),
-    '        THROTTLE',
-    '        └ Codex spare reset ×2 · expires Tue Dec 01',
-    '        redeem before expiry',
+    '         5h   9% ↻ 23:10',
+    '         wk  16% ↻ Tue 14:49',
+    '          THROTTLE ',
+    '         ↺ 2 spare resets · expires Tue Dec 01',
+    '         redeem before expiry',
   ])
   await paneUi.redraw(pane.props)
   await firstOpen
@@ -772,14 +787,15 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   now = 5001
   tick()
   expect(await waitForRow(/Added fixture tests/)).toMatch(/✓.*13:21/)
-  expect(await waitForRow(/^OK$/)).toBe('OK')
-  expect((await paneUi.find({ type: 'Box', text: /^ {8}└/ }))?.text).toBe('        └ Codex spare reset ×1')
-  expect((await paneUi.find({ type: 'Text', text: /^└ Codex spare reset ×1$/ }))?.props.color).toBe(undefined)
+  expect(await waitForRow(/^↺ 1 spare reset$/)).toBe('↺ 1 spare reset')
+  expect(await paneUi.find({ type: 'Text', text: /^ (?:OK|THROTTLE) $/ })).toBe(undefined)
+  expect((await paneUi.find({ type: 'Box', text: /^ {9}↺/ }))?.text).toBe('         ↺ 1 spare reset')
+  expect((await paneUi.find({ type: 'Text', text: /^↺ 1 spare reset$/ }))?.props.color).toBe(undefined)
   expect(pidChecks).toBe(1)
   expect(tailReads.length).toBe(1)
   expect(usageCalls).toBe(2)
   expect(queueReads).toBe(1)
-  expect((await paneUi.find({ type: 'Box', text: /^Queue {3}⧗/ }))?.text).toBe('Queue   ⧗3 waiting')
+  expect(await paneUi.find({ type: 'Box', text: /^WORKERS ─+ 1 done · ⧗3 queued$/ })).not.toBe(undefined)
   await bandUi.redraw()
   expect(await bandText()).toMatch(/Codex 1 done/)
   expect(claudeUsageCalls).toBe(1)
@@ -790,10 +806,9 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   tick()
   expect(await waitForRow(/^42%$/)).toBe('42%')
   expect(queueReads).toBe(2)
-  expect(await paneUi.find({ type: 'Box', text: /^Queue/ })).toBe(undefined)
-  const placeholder = (label: string) => label + ' '.repeat(16) + '—' + ' '.repeat(19)
-  expect((await paneUi.find({ type: 'Box', text: /^Claude {2}5h/ }))?.text)
-    .toBe('Claude  ' + placeholder('5h') + '   ' + placeholder('wk') + '   ctx 42%')
+  expect(await paneUi.find({ type: 'Text', text: /⧗\d+ queued/ })).toBe(undefined)
+  expect((await paneUi.find({ type: 'Box', text: /^Claude {3}/ }))?.text)
+    .toBe('Claude      —' + ' '.repeat(13) + '—' + ' '.repeat(13) + 'ctx 42%')
   expect(claudeUsageCalls).toBe(2)
   await bandUi.redraw()
   expect(await bandText()).toBe('Claude ctx 42% │ Codex 1 done · 5h 9% · wk 16% · ↺1 │ /codex-workers')
@@ -850,21 +865,24 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
     tick()
     await waitForRow(paneText)
   }
-  await advance('STATUS=BLOCKED RESETS=2 ADVICE=REDEEM_BEFORE_EXPIRY', /^BLOCKED$/)
+  await advance('STATUS=BLOCKED RESETS=2 ADVICE=REDEEM_BEFORE_EXPIRY', /^ BLOCKED $/)
   expect(toasts).toEqual([firstAdvice, firstAdvice])
-  await advance('STATUS=OK RESETS=2 ADVICE=REDEEM_RECOMMENDED', /Codex spare reset ×2 · redeem recommended/)
+  await advance('STATUS=OK RESETS=2 ADVICE=REDEEM_RECOMMENDED', /^redeem recommended$/)
+  expect((await paneUi.find({ type: 'Box', text: /^ {9}↺/ }))?.text).toBe('         ↺ 2 spare resets · redeem recommended')
+  expect(await paneUi.find({ type: 'Text', text: /^ (?:OK|BLOCKED) $/ })).toBe(undefined)
   expect(toasts).toEqual([firstAdvice, firstAdvice, reset, changedAdvice])
-  await advance('STATUS=OK RESETS=3 ADVICE=REDEEM_RECOMMENDED', /└ Codex spare reset ×3/)
+  await advance('STATUS=OK RESETS=3 ADVICE=REDEEM_RECOMMENDED', /^↺ 3 spare resets$/)
   expect(toasts).toEqual([firstAdvice, firstAdvice, reset, changedAdvice])
-  await advance('STATUS=BLOCKED', /^BLOCKED$/)
-  expect(await paneUi.find({ type: 'Box', text: /^ {8}└/ })).toBe(undefined)
-  expect((await paneUi.find({ type: 'Box', text: /^Queue {3}⧗/ }))?.text).toBe('Queue   ⧗3 waiting')
-  await advance('STATUS=THROTTLE', /^THROTTLE$/)
+  await advance('STATUS=BLOCKED', /^ BLOCKED $/)
+  expect(await paneUi.find({ type: 'Box', text: /^ {9}↺/ })).toBe(undefined)
+  expect(await paneUi.find({ type: 'Box', text: /^WORKERS ─+ 1 done · ⧗3 queued$/ })).not.toBe(undefined)
+  await advance('STATUS=THROTTLE', /^ THROTTLE $/)
   expect(toasts).toEqual([firstAdvice, firstAdvice, reset, changedAdvice, reset])
 
   queueExists = false
-  await advance('STATUS=BLOCKED', /^BLOCKED$/)
-  await advance('STATUS=OK RESETS=2 ADVICE=REDEEM_RECOMMENDED', /^OK$/)
+  await advance('STATUS=BLOCKED', /^ BLOCKED $/)
+  await advance('STATUS=OK RESETS=2 ADVICE=REDEEM_RECOMMENDED', /^↺ 2 spare resets$/)
+  expect(await paneUi.find({ type: 'Text', text: /^ (?:OK|BLOCKED) $/ })).toBe(undefined)
   const expectedToasts = [firstAdvice, firstAdvice, reset, changedAdvice, reset, changedAdvice]
   expect(toasts).toEqual(expectedToasts)
 
@@ -872,7 +890,7 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   const restartedTimer = new Promise<void>(resolve => { timerRegistered = resolve })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await restartedTimer
-  await advance('STATUS=OK RESETS=4 ADVICE=REDEEM_RECOMMENDED', /└ Codex spare reset ×4/)
+  await advance('STATUS=OK RESETS=4 ADVICE=REDEEM_RECOMMENDED', /^↺ 4 spare resets$/)
   expect(toasts).toEqual(expectedToasts)
 
   // Missing gemini-usage.sh renders nothing Gemini-related.
@@ -880,47 +898,49 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   expect(await paneUi.find({ type: 'Box', text: /^Gemini/ })).toBe(undefined)
   expect(await bandText()).not.toContain('Gemini')
 
-  // When gemini-usage.sh is installed, the footer aligns 3 rows and the band adds Gemini, with Queue after Gemini.
+  // With Gemini installed, all three providers align and the queue count stays in the workers header.
   geminiInstalled = true
   queueExists = true
   now += 30
   tick()
   const geminiRow = await waitForRow(/^Gemini/)
-  const geminiFullRow = (await paneUi.find({ type: 'Box', text: /^Gemini {2}5h/ }))?.text ?? ''
-  expect(geminiRow).toBe('Gemini  ')
-  expect(geminiFullRow).toBe('Gemini  5h ░░░░░░░░░░    4%  refills 06:49       wk ░░░░░░░░░░    2%  refills Tue 01:49   OK')
-  const headerNow = (await paneUi.find({ type: 'Box', text: /^ {8}5-hour window/ }))?.text ?? ''
-  const claudeRowNow = (await paneUi.find({ type: 'Box', text: /^Claude {2}5h/ }))?.text ?? ''
-  const codexRowNow = (await paneUi.find({ type: 'Box', text: /^Codex {3}5h/ }))?.text ?? ''
-  expect(headerNow.indexOf('5-hour window')).toBe(claudeRowNow.indexOf('5h'))
-  expect(headerNow.indexOf('weekly window')).toBe(claudeRowNow.indexOf('wk'))
+  const geminiFullRow = (await paneUi.find({ type: 'Box', text: /^Gemini {3}/ }))?.text ?? ''
+  expect(geminiRow).toBe('Gemini   ')
+  expect(geminiFullRow).toBe('Gemini     4% ↻ 06:49    2% ↻ Tue 01:49')
+  const headerNow = (await paneUi.find({ type: 'Box', text: /^USAGE ─+ 5-hour ─+ week ─+$/ }))?.text ?? ''
+  const claudeRowNow = (await paneUi.find({ type: 'Box', text: /^Claude {3}/ }))?.text ?? ''
+  const codexRowNow = (await paneUi.find({ type: 'Box', text: /^Codex {4}/ }))?.text ?? ''
+  const claudeWeeklyPercent = claudeRowNow.indexOf('%', claudeRowNow.indexOf('%') + 1)
+  expect(headerNow.indexOf('5-hour')).toBe(claudeRowNow.indexOf('%') - 3)
+  expect(headerNow.indexOf('week')).toBe(claudeWeeklyPercent - 3 + 10)
   for (const row of [codexRowNow, geminiFullRow]) {
-    expect(row.indexOf('5h')).toBe(claudeRowNow.indexOf('5h'))
-    expect(row.indexOf('wk')).toBe(claudeRowNow.indexOf('wk'))
     expect(row.indexOf('%')).toBe(claudeRowNow.indexOf('%'))
-    expect(row.lastIndexOf('%')).toBe(claudeRowNow.indexOf('%', claudeRowNow.indexOf('wk')))
+    expect(row.lastIndexOf('%')).toBe(claudeWeeklyPercent)
   }
-  const footerBoxes = (await paneUi.findAll({
+  const paneRows = (await paneUi.findAll({
     type: 'Box',
-    text: /^(?: {8}5-hour window|Claude {2}|Codex {3}| {8}└|Gemini {2}|Queue {3})/,
+    text: /^(?:WORKERS ─+ 1 done · ⧗3 queued$|USAGE ─+|Claude {3}|Codex {4}| {9}↺|Gemini {3})/,
   })).map(row => row.text)
-  const codexIdx = footerBoxes.findIndex(text => text.startsWith('Codex   '))
-  const spareIdx = footerBoxes.findIndex(text => text.startsWith('        └ Codex spare reset'))
-  const geminiIdx = footerBoxes.findIndex(text => text.startsWith('Gemini  '))
-  const queueIdx = footerBoxes.findIndex(text => text.startsWith('Queue   '))
-  expect(codexIdx).toBeGreaterThan(0)
+  const queueIdx = paneRows.findIndex(text => text.startsWith('WORKERS '))
+  const usageIdx = paneRows.findIndex(text => text.startsWith('USAGE '))
+  const codexIdx = paneRows.findIndex(text => text.startsWith('Codex    '))
+  const spareIdx = paneRows.findIndex(text => text.startsWith('         ↺'))
+  const geminiIdx = paneRows.findIndex(text => text.startsWith('Gemini   '))
+  expect(queueIdx).toBeGreaterThanOrEqual(0)
+  expect(usageIdx).toBeGreaterThan(queueIdx)
+  expect(codexIdx).toBeGreaterThan(usageIdx)
   expect(spareIdx).toBe(codexIdx + 1)
   expect(geminiIdx).toBe(spareIdx + 1)
-  expect(queueIdx).toBe(geminiIdx + 1)
-  expect(footerBoxes[queueIdx]).toBe('Queue   ⧗3 waiting')
-  for (const line of footerBoxes) {
-    expect(line).not.toMatch(/\bresets\b/)
+  for (const line of [claudeRowNow, codexRowNow, geminiFullRow]) {
+    expect(line).not.toMatch(/\b(?:refills|resets)\b/)
   }
   await paneUi.redraw({ ...pane.props, bodyColumns: 60 })
-  const geminiStacked = (await paneUi.findAll({ type: 'Box', text: /^Gemini$|^ {8}(?:5h|wk|OK$|└ Codex spare reset)/ }))
-  expect(geminiStacked.some(row => row.text === 'Gemini')).toBe(true)
-  expect(geminiStacked.some(row => row.text === '        OK')).toBe(true)
-  const narrowSpareIdx = geminiStacked.findIndex(row => row.text.startsWith('        └ Codex spare reset'))
+  const geminiStacked = await paneUi.findAll({ type: 'Box', text: /^Gemini$|^ {9}(?:5h|wk|↺)/ })
+  expect(geminiStacked.slice(-3).map(row => row.text)).toEqual([
+    'Gemini', '         5h   4% ↻ 06:49', '         wk   2% ↻ Tue 01:49',
+  ])
+  expect(await paneUi.find({ type: 'Text', text: /^\s*OK\s*$/ })).toBe(undefined)
+  const narrowSpareIdx = geminiStacked.findIndex(row => row.text.startsWith('         ↺'))
   const narrowGeminiIdx = geminiStacked.findIndex(row => row.text === 'Gemini')
   expect(narrowSpareIdx).toBeGreaterThanOrEqual(0)
   expect(narrowSpareIdx).toBeLessThan(narrowGeminiIdx)
@@ -946,17 +966,18 @@ test('the live poll drives the terminal pane, band, auto-open and command toggle
   })
   now += 300
   tick()
-  expect(await waitForRow(/^Compute/)).toMatch(/^Compute/)
+  expect(await waitForRow(/^COMPUTE$/)).toBe('COMPUTE')
   expect(computeCalls).toBe(callsBeforeCompute + 1)
-  expect((await paneUi.find({ type: 'Box', text: /^Colab/ }))?.text).toBe('Colab        free · T4 · TPU v5e · 1 session')
-  expect((await paneUi.find({ type: 'Box', text: /^This Mac/ }))?.text).toBe('This Mac     CPU 23% of 10 · RAM 63% · no CUDA')
+  expect((await paneUi.find({ type: 'Box', text: /^Colab/ }))?.text).toBe('Colab    free · T4 · TPU v5e · 1 session')
+  expect((await paneUi.find({ type: 'Box', text: /^This Mac/ }))?.text).toBe('This Mac CPU  23% of 10 · RAM  63% · no CUDA')
 
   // Subsequent poll at +1000s fails, keeps last good value and marks it stale (> 15 min old).
   computeInstalled = false
   now += 1000
   tick()
-  expect(await waitForRow(/^  stale$/)).toBe('  stale')
-  expect((await paneUi.find({ type: 'Box', text: /^Colab/ }))?.text).toBe('Colab        free · T4 · TPU v5e · 1 session')
+  expect(await waitForRow(/^stale$/)).toBe('stale')
+  expect(await paneUi.find({ type: 'Box', text: /^COMPUTE ─+ stale$/ })).not.toBe(undefined)
+  expect((await paneUi.find({ type: 'Box', text: /^Colab/ }))?.text).toBe('Colab    free · T4 · TPU v5e · 1 session')
 
   await paneUi.unmount()
   await bandUi.unmount()
@@ -1022,6 +1043,49 @@ test('continuation batches sort directly after their original batch regardless o
   expect(orphanCont.map(g => g.batch)).toEqual(['alpha ↪', 'beta'])
 })
 
+test('worker row segments preserve the plain string and style status, details and activity', () => {
+  const cases = [
+    { item: { ...worker({}), activity: 'editing\nregister.tsx' }, glyph: '⠋', color: 'claude', running: true },
+    { item: worker({ status: 'done', exit_code: 0, ended_at: 4250 }), glyph: '✓', color: 'success', running: false },
+    { item: worker({ status: 'failed', exit_code: 2, ended_at: 4250 }), glyph: '✗', color: 'error', running: false },
+    { item: worker({ status: 'killed', ended_at: 4250 }), glyph: '⊘', color: 'warning', running: false },
+    { item: worker({}, 4280), glyph: '?', color: 'warning', running: false },
+    { item: worker({ engine: 'kaggle', model: 'T4x2', name: 'gpu-job' }), glyph: '⠋', color: 'claude', running: true },
+    { item: worker({ engine: 'gemini', brief: '/fixtures/impl.cont.md' }), glyph: '⠋', color: 'claude', running: true },
+  ]
+  for (const { item, glyph, color, running } of cases) {
+    for (const columns of [0, 4, 31, 120]) {
+      const segments = workerRowSegments(item, 4300, columns, 8)
+      expect(segments.map(segment => segment.text).join('')).toBe(workerRow(item, 4300, columns, 8))
+    }
+    const segments = workerRowSegments(item, 4300, 120, 8)
+    expect(segments.find(segment => segment.text === glyph)?.color).toBe(color)
+    expect(segments.find(segment => segment.text.endsWith(item.record.name))?.bold).toBe(running)
+    expect(segments.find(segment => /\d\d:\d\d$/.test(segment.text))?.dimColor).toBe(true)
+  }
+  expect(workerRow(cases[0]!.item, 4300, 120, 8)).toBe('  ⠋ impl      low · ws  01:40   editing register.tsx')
+  expect(workerRowSegments(cases[1]!.item, 4300, 120, 8).find(segment => segment.text === '   exit 0')?.dimColor).toBe(true)
+  expect(workerRowSegments(cases[2]!.item, 4300, 120, 8).find(segment => segment.text === '   exit 2')?.color).toBe('error')
+  const failed = { ...worker({ status: 'failed', failure: 'timeout', ended_at: 4250 }), resultLine: 'timeout' }
+  expect(workerRowSegments(failed, 4300, 120, 8).find(segment => segment.text === '   timeout')?.color).toBe('error')
+})
+
+test('meters use threshold colors and clip only as whole segments', () => {
+  const meters = [0, 55, 75, 95, null].map(value => meterSegment(value, 10))
+  expect(meters.map(({ text, meter }) => [text, meter])).toEqual([
+    ['░░░░░░░░░░', { filled: 0, width: 10, color: 'success' }],
+    ['██████░░░░', { filled: 6, width: 10, color: 'success' }],
+    ['████████░░', { filled: 8, width: 10, color: 'warning' }],
+    ['██████████', { filled: 10, width: 10, color: 'error' }],
+    ['░░░░░░░░░░', { filled: 0, width: 10, color: 'success' }],
+  ])
+  const meter = meters[1]!
+  const row = [{ text: 'GPU ' }, meter, { text: ' 55%' }]
+  expect(clipRow(row, 18)).toEqual(row)
+  expect(clipRow(row, 14)).toEqual(row.slice(0, 2))
+  expect(clipRow(row, 13)).toEqual([{ text: 'GPU ' }, { text: '…', dimColor: true }])
+})
+
 test('compute footer rows render OK, THROTTLE, error and stale states', () => {
   const refill = new Date(2026, 11, 3, 16, 0)
   const refillIso = refill.toISOString()
@@ -1041,12 +1105,13 @@ test('compute footer rows render OK, THROTTLE, error and stale states', () => {
     local: { cpus: 10, load1: 2.33, cpu_pct: 23, mem_used_pct: 63, cuda: false, note: 'Apple GPU, no CUDA' },
   }
   const okRows = computeFooterRows(okSnapshot, nowMs, 120)
+  const heading = 'COMPUTE ' + '─'.repeat(112)
   expect(rowText(okRows)).toEqual([
-    'Compute      left          refills',
-    'Kaggle GPU   29.99/30 h    Thu 16:00',
-    'Kaggle TPU   20/20 h       Thu 16:00',
-    'Colab        free · T4 · TPU v5e · 1 session',
-    'This Mac     CPU 23% of 10 · RAM 63% · no CUDA',
+    heading,
+    'Kaggle   GPU ░░░░░░░░ 29.99 of 30 h left ↻ Thu 16:00',
+    '         TPU ░░░░░░░░ 20 of 20 h left ↻ Thu 16:00',
+    'Colab    free · T4 · TPU v5e · 1 session',
+    'This Mac CPU █░░░░ 23% of 10 · RAM ███░░ 63% · no CUDA',
   ])
   expect(okRows.flat().filter(seg => seg.color)).toEqual([])
 
@@ -1055,9 +1120,9 @@ test('compute footer rows render OK, THROTTLE, error and stale states', () => {
     ...okSnapshot,
     colab: { paid_units: 12.5, active_sessions: 2, eligible_gpus: ['L4'] },
   }, nowMs, 120)
-  expect(rowText(paidRows).find(line => line.startsWith('Colab'))).toBe('Colab        units 12.5 · L4 · 2 sessions')
+  expect(rowText(paidRows).find(line => line.startsWith('Colab'))).toBe('Colab    units 12.5 · L4 · 2 sessions')
 
-  // THROTTLE colors label yellow and high used% red/yellow via percentColor(used/total).
+  // THROTTLE is an inverse warning chip and quota text uses percentColor(used/total).
   const throttleRows = computeFooterRows({
     ...okSnapshot,
     kaggle: {
@@ -1065,12 +1130,12 @@ test('compute footer rows render OK, THROTTLE, error and stale states', () => {
       status: 'THROTTLE',
     },
   }, nowMs, 120)
-  expect(rowText(throttleRows)[1]).toBe('Kaggle GPU   2.5/30 h      Thu 16:00  THROTTLE')
+  expect(rowText(throttleRows)[1]).toBe('Kaggle   GPU ███████░ 2.5 of 30 h left ↻ Thu 16:00  THROTTLE ')
   expect(throttleRows[1]!.filter(seg => seg.color).map(s => [s.text.trim(), s.color])).toEqual([
-    ['Kaggle GPU', 'yellow'],
-    ['2.5/30 h', 'red'],
-    ['THROTTLE', 'yellow'],
+    ['2.5 of 30 h left', 'red'],
+    ['THROTTLE', 'warning'],
   ])
+  expect(throttleRows[1]!.find(seg => seg.text.trim() === 'THROTTLE')?.inverse).toBe(true)
 
   // Error renders dim "Kaggle ... unavailable" without crashing and keeps Colab + Local.
   const errRows = computeFooterRows({
@@ -1078,10 +1143,10 @@ test('compute footer rows render OK, THROTTLE, error and stale states', () => {
     kaggle: { error: 'not signed in' },
   }, nowMs, 120)
   expect(rowText(errRows)).toEqual([
-    'Compute',
-    'Kaggle       unavailable',
-    'Colab        free · T4 · TPU v5e · 1 session',
-    'This Mac     CPU 23% of 10 · RAM 63% · no CUDA',
+    heading,
+    'Kaggle   unavailable',
+    'Colab    free · T4 · TPU v5e · 1 session',
+    'This Mac CPU █░░░░ 23% of 10 · RAM ███░░ 63% · no CUDA',
   ])
   expect(errRows[1]!.every(seg => seg.dimColor)).toBe(true)
 
@@ -1110,16 +1175,16 @@ test('compute footer wraps cleanly in narrow panes', () => {
     expect(Array.from(line).length).toBeLessThanOrEqual(35)
   }
   expect(lines).toEqual([
-    'Compute',
-    'Kaggle GPU',
-    '        29.99/30 h',
-    '        refills Thu 16:00',
+    'COMPUTE ' + '─'.repeat(27),
+    'Kaggle   GPU',
+    '        ░░░░░░░░ 29.99 of 30 h left',
+    '        ↻ Thu 16:00',
     'Colab',
     '        free · T4 · TPU v5e',
     '        1 session',
     'This Mac',
-    '        CPU 23% of 10 · RAM 63%',
-    '        no CUDA',
+    '        CPU █░░░░ 23% of 10',
+    '        RAM ███░░ 63% · no CUDA',
   ])
 })
 
@@ -1586,7 +1651,9 @@ test('an unfocused pane draws plain rows and no Buttons (flicker fix)', async ($
   expect(await waitForBox(/codex-a/)).toContain('▸')
   expect(await paneUi.findAll({ type: 'Button' })).toEqual([])
   expect(await paneUi.find({ type: 'Text', text: /codex-a/ })).not.toBe(undefined)
-  expect(await paneUi.find({ type: 'Text', text: /ctrl\+x tab/ })).not.toBe(undefined)
+  expect(await paneUi.find({ type: 'Box', text: /^WORKERS ─+ 1 running · 1 done$/ })).not.toBe(undefined)
+  const hint = await paneUi.find({ type: 'Text', text: /^click the pane \(ctrl\+x tab\), then a row to expand its log$/ })
+  expect(hint?.props.dimColor).toBe(true)
   await paneUi.unmount()
 })
 
@@ -1807,15 +1874,16 @@ test('live pane shows progress and last live line for running GPU workers, tails
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await firstTimer
+  const paneProps = {
+    title: 'Codex workers', bodyColumns: 120, isFocused: true, placement: 'dock',
+    scroll: { offset: 0, bodyRows: 40 }, view: {},
+  } as const
   const paneUi = await $.ui.mount({
     plugin: 'codex-workers',
     component: 'Pane',
     requestId: 'codex-workers',
     surface: 'terminal',
-    props: {
-      title: 'Codex workers', bodyColumns: 120, isFocused: true, placement: 'dock',
-      scroll: { offset: 0, bodyRows: 40 }, view: {},
-    },
+    props: paneProps,
   })
 
   async function waitForBox(text: RegExp) {
@@ -1843,6 +1911,32 @@ test('live pane shows progress and last live line for running GPU workers, tails
   expect(await buttonText(/train_tiny/)).toBe('  ▸ ⠸ train_tiny  kaggle T4x2  03:03   render · 42/180 · 23% · ETA 1:57')
   expect(await buttonText(/prep_data/)).toBe('  ▸ ⠸ prep_data   colab V5E1  01:03   epoch 0 downloading checkpoint')
   expect(statCalls).toEqual([kaggleRun.live_log!, colabRun.live_log!])
+  async function expectProgress() {
+    const bars = await paneUi.findAll({ type: 'Progress' })
+    if (bars.length) {
+      expect(bars.map(({ props }) => [props.label, props.value, props.max, props.valueText, props.color])).toEqual([
+        ['render', 42, 180, '42/180', 'claude'],
+      ])
+    } else {
+      // Claude Code 2.1.334 lowers Progress to terminal Boxes before the test query sees it.
+      expect(await paneUi.find({ type: 'Text', text: /^render 42\/180$/ })).not.toBe(undefined)
+      const fill = (await paneUi.findAll({ type: 'Box' })).filter(item => item.props.backgroundColor === 'claude')
+      expect(fill.map(item => item.props.width)).toEqual(['23%'])
+    }
+    const wrappers = (await paneUi.findAll({ type: 'Box' })).filter(item => item.props.paddingLeft === 5)
+    expect(wrappers.map(item => item.props.height)).toEqual([1])
+    expect(await paneUi.find({ type: 'Text', text: /^  42\/180$/ })).not.toBe(undefined)
+  }
+  async function expectNoProgress() {
+    expect(await paneUi.findAll({ type: 'Progress' })).toEqual([])
+    expect((await paneUi.findAll({ type: 'Box' })).filter(item => item.props.paddingLeft === 5)).toEqual([])
+  }
+  await expectProgress()
+  await paneUi.redraw({ ...paneProps, bodyColumns: 40 })
+  await expectProgress()
+  await paneUi.redraw({ ...paneProps, bodyColumns: 39 })
+  await expectNoProgress()
+  await paneUi.redraw(paneProps)
 
   // Press train_tiny on the focused pane to expand: next poll reads live.log once (not twice) and renders dim lines.
   await press(kaggleRun.id)
@@ -1863,6 +1957,7 @@ test('live pane shows progress and last live line for running GPU workers, tails
     lostAt: null,
     resultLine: '',
     log: logFromTail(kaggleRun, kaggleRun.live_log!, kaggleLiveLog, false),
+    progress: parseProgress(kaggleLiveLog),
   }
   const secondSnapshot: Worker = {
     record: kaggleRun,
@@ -1870,6 +1965,7 @@ test('live pane shows progress and last live line for running GPU workers, tails
     lostAt: null,
     resultLine: '',
     log: logFromTail(kaggleRun, kaggleRun.live_log!, kaggleLiveLog, false),
+    progress: parseProgress(kaggleLiveLog),
   }
   expect(sameValue(firstSnapshot, secondSnapshot)).toBe(true)
 
@@ -1886,10 +1982,11 @@ test('live pane shows progress and last live line for running GPU workers, tails
   expect(await waitForBox(/done · 03:05/)).toContain('done · 03:05')
   expect(statCalls).toEqual(['/fixtures/train_tiny/kaggle.log'])
   expect(await buttonText(/prep_data/)).toBe('  ▸ ✓ prep_data   colab V5E1  01:05   exit 0')
+  await expectNoProgress()
 
   // Subsequent idle poll with unchanged logs keeps the current state (sameValue).
-  const finishedA = { ...firstSnapshot, record: runsList[0]!, activity: '', log: logFromTail(runsList[0]!, '/fixtures/train_tiny/kaggle.log', kaggleFinalLog, false) }
-  const finishedB = { ...secondSnapshot, record: runsList[0]!, activity: '', log: logFromTail(runsList[0]!, '/fixtures/train_tiny/kaggle.log', kaggleFinalLog, false) }
+  const finishedA = { ...firstSnapshot, record: runsList[0]!, activity: '', progress: undefined, log: logFromTail(runsList[0]!, '/fixtures/train_tiny/kaggle.log', kaggleFinalLog, false) }
+  const finishedB = { ...secondSnapshot, record: runsList[0]!, activity: '', progress: undefined, log: logFromTail(runsList[0]!, '/fixtures/train_tiny/kaggle.log', kaggleFinalLog, false) }
   expect(sameValue([finishedA], [finishedB])).toBe(true)
 
   await paneUi.unmount()

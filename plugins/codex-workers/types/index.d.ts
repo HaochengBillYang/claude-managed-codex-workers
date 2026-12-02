@@ -34,7 +34,16 @@ export type ProgressInfo = {
   stage: string | null
 }
 
-export type LogSegment = { text: string; color?: 'yellow' | 'red'; dimColor?: boolean }
+export type Color = 'yellow' | 'red' | 'success' | 'warning' | 'error' | 'claude' | 'subtle' | 'inactive' | 'suggestion'
+
+export type LogSegment = {
+  text: string
+  color?: Color
+  dimColor?: boolean
+  bold?: boolean
+  inverse?: boolean
+  meter?: { filled: number; width: number; color: Color }
+}
 
 export type WorkerLog = {
   lines: LogSegment[][]
@@ -49,6 +58,7 @@ export type Worker = {
   lostAt: number | null
   resultLine: string
   log?: WorkerLog
+  progress?: ProgressInfo | null
 }
 
 export type WorkersSnapshot = { now: number; workers: Worker[] }
