@@ -35,3 +35,20 @@ Branch: `windows`. Goal: the same Claude ⇄ Codex setup (see `setup.md`) works 
 ## Out of scope
 - Linux (welcome later, but it isn't required).
 - Changing the delegation policy, the effort/sandbox rules or the usage thresholds. Raise an issue instead.
+
+## Sync with `main` (2026-12-02)
+`origin/main` (b151b77) was merged into `windows` and the new core features were ported:
+- `codex-run.sh` / `codex-usage.sh`: `main`'s logic (model flag, failure records, background resets refresh), plus the portable pieces of this branch (jq discovery, CRLF strip, GNU/BSD `date`/`stat` helpers).
+- New core scripts run under Git Bash through `portable.sh`, the jq shim. `compute-usage.sh` gained a Windows branch for local CPU, RAM and CUDA.
+- Plugin 0.3.1: `main`'s pane (compute footer, expandable logs) plus the Windows host calls (Git Bash argv, `kill -0` via Git Bash, `mv` via Git Bash, `USERPROFILE` home, `C:/` absolute paths). It has 45 plugin tests, including Windows ones.
+- Codex-verify follow-ups: `codex-resets-refresh.sh` finds the Windows app's CLI under `%LOCALAPPDATA%` like `codex-run.sh`; `codex-run.sh` strips jq.exe's CR from PIDs before `kill -0` when pruning records; `codex-queue.sh` reports the Gemini lane UNKNOWN on Windows unless `GEMINI_USAGE_CMD` is set.
+- Test fixes, all for Windows only: `test_codex_usage.sh` treats MINGW as GNU; `test_codex_queue.sh` expects native `C:/` paths; `test_install.sh` isolates `%LOCALAPPDATA%` so it finds its Codex stub.
+
+## Backlog: Google / Kaggle lanes (set up later)
+These came from `main` unported. They are optional, and the Codex lane does not need them.
+- **Gemini / agy** (`gemini-run.sh`, `gemini-run-once.sh`, `gemini-usage.sh`): check the agy CLI on Windows, its auth and its log locations. Then turn on `GEMINI_USAGE_SCRIPT` in the plugin for Windows, remove the Windows `gemini_lane_off` default in `codex-queue.sh` (setting `GEMINI_USAGE_CMD` already overrides it), and un-skip `test_gemini_*.sh`.
+- **Colab** (`colab-llm.sh`, `colab-gpu.sh`, `colab-common.sh`, `colab-usage.py`): needs a `colab_cli` Python environment and Google sign-in. Check the Python path (`COLAB_PYTHON`) and its quoting under Git Bash, then un-skip `test_colab_*.sh`.
+- **Kaggle** (`kaggle-*.sh`): needs the `kaggle` CLI and a token (`KAGGLE_TOKEN_CMD`). Check its `date`/`stat` use and its CRLF output, then un-skip `test_kaggle_*.sh`.
+- Until then, `tests/review.sh` prints `SKIP … (Windows backlog)` for these six suites. CI (ubuntu and macOS) still runs them.
+- Known from `main`, not Windows-specific: `codex-usage.sh` lists session files with word splitting, so a `$HOME` containing spaces hides snapshots (STATUS=UNKNOWN). This machine's home path has no spaces; fix it upstream.
+- Local-only issue: Ruby 3.4 with both minitest 5 and 6 plus `minitest-mock` fails `test/test_rate_limiter.rb` on load. That is the environment, not the port (see setup.md).

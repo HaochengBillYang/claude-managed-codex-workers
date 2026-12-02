@@ -1,10 +1,11 @@
 {
   "name": "codex-workers",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Live workflow view of Codex (GPT) workers launched by codex-run.sh",
   "types": "./types/index.d.ts",
   "author": {
     "name": "HaochengBillYang"
   },
-  "homepage": "https://github.com/HaochengBillYang/claude-managed-codex-workers"
+  "homepage": "https://github.com/HaochengBillYang/claude-managed-codex-workers",
+  "license": "MIT"
 }

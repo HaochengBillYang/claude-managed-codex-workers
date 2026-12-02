@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check shell syntax
+        run: |
+          find . \( -name .git -o -name .claude -o -name .codex-briefs \) -prune -o \
+            -type f -name '*.sh' -exec bash -c '
+              status=0
+              for script do
+                bash -n "$script" || status=1
+              done
+              exit "$status"
+            ' bash {} +
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3.11'
+      - name: Test the rate limiter
+        run: ruby -Ilib -Itest test/test_rate_limiter.rb
+      - name: Test the Codex queue
+        run: bash tests/test_codex_queue.sh
+      - name: Test the Codex run wrapper
+        run: bash tests/test_codex_run.sh
+      - name: Test the usage check
+        run: bash tests/test_codex_usage.sh
+      - name: Test the banked-resets refresh
+        run: bash tests/test_resets_refresh.sh
+      - name: Test the installer
+        run: bash tests/test_install.sh
+      - name: Test the Claude budget
+        run: bash tests/test_claude_budget.sh
+      - name: Test the Gemini run wrapper
+        run: bash tests/test_gemini_run.sh
+      - name: Test the Gemini usage check
+        run: bash tests/test_gemini_usage.sh
+      - name: Test the handoff brief
+        run: bash tests/test_handoff_brief.sh
+      - name: Test the job progress parser
+        run: bash tests/test_job_progress.sh
+      - name: Test the Colab LLM batch runner
+        run: bash tests/test_colab_llm.sh
+      - name: Test the Colab GPU runner
+        run: bash tests/test_colab_gpu.sh
+      - name: Test the Kaggle usage check
+        run: bash tests/test_kaggle_usage.sh
+      - name: Test the Kaggle GPU runner
+        run: bash tests/test_kaggle_gpu.sh
+      - name: Test compute usage
+        run: bash tests/test_compute_usage.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code
+      - name: Validate the plugin marketplace
+        run: claude plugin validate .
+      - name: Test the plugin
+        run: claude plugin test plugins/codex-workers
