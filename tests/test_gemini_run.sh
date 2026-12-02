@@ -55,10 +55,10 @@ echo "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c6\",\"status\":\"
 exit 0'
 stub graceful 'trap '\'': > "$TERM_MARKER"; sleep 2; exit 0'\'' TERM
 : > "$READY_MARKER"
-while :; do sleep 0.1; done'
+_n=0; while [ $_n -lt 600 ]; do sleep 0.1; _n=$((_n+1)); done  # bounded: ends itself after ~60 s'
 stub stubborn 'trap '\'': > "$TERM_MARKER"'\'' TERM
 : > "$READY_MARKER"
-while :; do sleep 0.1; done'
+_n=0; while [ $_n -lt 600 ]; do sleep 0.1; _n=$((_n+1)); done  # bounded: ends itself after ~60 s'
 
 export REAL_JQ
 REAL_JQ=$(command -v jq) || exit 1

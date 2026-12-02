@@ -53,7 +53,7 @@ case $sub in
     echo "$n" > "$NEW_COUNTER"
     if [ "${NEW_HANG:-no}" = yes ]; then
       trap 'exit 143' TERM
-      while :; do sleep 0.2; done
+      _n=0; while [ $_n -lt 300 ]; do sleep 0.2; _n=$((_n+1)); done  # bounded: ends itself after ~60 s
     fi
     if [ "$n" -le "${NEW_FAIL_COUNT:-0}" ]; then
       echo "Error: Allocation refused" >&2
@@ -119,7 +119,7 @@ case $sub in
       sleep_exec)
         trap ': > "${EXEC_TERM_MARKER:-/dev/null}"; exit 143' TERM
         : > "${READY_MARKER:-/dev/null}"
-        while :; do sleep 0.1; done
+        _n=0; while [ $_n -lt 600 ]; do sleep 0.1; _n=$((_n+1)); done  # bounded: ends itself after ~60 s
         ;;
       *)
         echo "unknown STUB_MODE: ${STUB_MODE:-}" >&2
