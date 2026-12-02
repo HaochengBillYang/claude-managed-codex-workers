@@ -636,6 +636,9 @@ case $wait_timeout in ''|*[!0-9]*) wait_timeout=$((TIMEOUT + 1800)) ;; esac
 deadline=$((SECONDS + wait_timeout))
 kernel_status=
 status_errors=0
+last_status_class=
+queued_since_sec=
+queued_since_hhmm=
 kernel_lower=$(printf '%s' "$KERNEL_ID" | tr '[:upper:]' '[:lower:]')
 
 while :; do
@@ -654,6 +657,34 @@ while :; do
     elif printf '%s\n' "$cleaned" | grep -qE '(^|[^a-z])(cancel|canceled|cancelled|cancel_acknowledged|cancelacknowledged|cancel_requested|cancelrequested)([^a-z]|$)'; then
       kernel_status=cancelled
       break
+    fi
+    status_class=
+    if printf '%s\n' "$cleaned" | grep -qE '(^|[^a-z])(queued|pending)([^a-z]|$)'; then
+      status_class=queued
+    elif printf '%s\n' "$cleaned" | grep -qE '(^|[^a-z])running([^a-z]|$)'; then
+      status_class=running
+    fi
+    if [ -n "$status_class" ] && [ "$status_class" != "$last_status_class" ]; then
+      if [ "$status_class" = queued ]; then
+        if [ -z "$queued_since_sec" ]; then
+          queued_since_sec=$SECONDS
+          queued_since_hhmm=$(date +%H:%M)
+        fi
+        if [ -n "${live_log:-}" ]; then
+          printf 'kaggle: queued, waiting for a GPU (since %s)\n' "$queued_since_hhmm" >> "$live_log" 2>/dev/null || true
+        fi
+      elif [ "$status_class" = running ]; then
+        if [ -n "${live_log:-}" ]; then
+          if [ -n "$queued_since_sec" ]; then
+            queued_mins=$(( (SECONDS - queued_since_sec) / 60 ))
+            [ "$queued_mins" -lt 1 ] && queued_mins=1
+            printf 'kaggle: running on %s (queued %sm)\n' "$MODEL" "$queued_mins" >> "$live_log" 2>/dev/null || true
+          else
+            printf 'kaggle: running on %s\n' "$MODEL" >> "$live_log" 2>/dev/null || true
+          fi
+        fi
+      fi
+      last_status_class=$status_class
     fi
   else
     if grep -qiE 'authentication required|sign in|unauthorized' "$work_tmp/status.log"; then

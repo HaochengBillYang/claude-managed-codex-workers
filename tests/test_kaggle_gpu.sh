@@ -274,8 +274,21 @@ KAGGLE_BIN="$STUB_KAGGLE" CODEX_RUNS_DIR="$d/runs" KAGGLE_LOG="$d/kaggle.log" \
   "$d/src/job.py" --epochs 5 "hi world" >/dev/null 2>"$d/err"
 rc=$?
 expect 'happy path exits 0' "$rc" 0
+live_content=$(cat "$d/out/live.log")
+live_streamed=$(printf '%s\n' "$live_content" | grep -v '^kaggle: ' || true)
 expect 'live log has streamed lines and no exit marker' \
-  "$(cat "$d/out/live.log")" "$(printf 'stream started\n[progress] done=2 total=5 s=3 stage=render\nstream ready')"
+  "$live_streamed" "$(printf 'stream started\n[progress] done=2 total=5 s=3 stage=render\nstream ready')"
+queued_count=$(grep -c '^kaggle: queued, waiting for a GPU (since [0-9][0-9]:[0-9][0-9])$' "$d/out/live.log" || true)
+running_count=$(grep -c '^kaggle: running on T4x2 (queued [0-9][0-9]*m)$' "$d/out/live.log" || true)
+expect 'live log has exactly one queued status line' "$queued_count" 1
+expect 'live log has exactly one running status line' "$running_count" 1
+queued_line=$(grep -n '^kaggle: queued, waiting for a GPU (since ' "$d/out/live.log" | head -n 1 | cut -d: -f1)
+running_line=$(grep -n '^kaggle: running on ' "$d/out/live.log" | head -n 1 | cut -d: -f1)
+if [ -n "$queued_line" ] && [ -n "$running_line" ] && [ "$queued_line" -lt "$running_line" ]; then
+  ok 'live log records queued before running'
+else
+  bad "live log records queued before running (queued=$queued_line running=$running_line)"
+fi
 expect 'normal exit leaves no live-log processes' "$(live_relay_pids "$d"; live_follower_pids "$d")" ''
 expect 'output summary.txt contains inputs and args' \
   "$(cat "$d/out/summary.txt" 2>/dev/null)" 'alpha=file-content;beta=dir-content;args=--epochs,5,hi world'
