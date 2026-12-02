@@ -566,14 +566,27 @@ fi
 
 d=$(setup_case bigin)
 printf 'print("x")\n' > "$d/src/job.py"
-dd if=/dev/urandom of="$d/big.bin" bs=1048576 count=21 2>/dev/null
+# 500 KB of random bytes stays ~500 KB compressed: over the 450 KB default (measured Kaggle 400 at 1.87 MB).
+dd if=/dev/urandom of="$d/big.bin" bs=1024 count=500 2>/dev/null
 KAGGLE_BIN="$STUB_KAGGLE" CODEX_RUNS_DIR="$d/runs" KAGGLE_LOG="$d/kaggle.log" \
   "$RUN" --in "$d/big.bin" "$d/src/job.py" >/dev/null 2>"$d/err"
-expect '--in over 20 MB exits 2' "$?" 2
+expect '--in over 450 KB exits 2' "$?" 2
 if [ ! -e "$d/kaggle.log" ] && [ -z "$(ls "$d/runs")" ] && grep -q -- '--dataset' "$d/err"; then
-  ok '--in over 20 MB makes zero kaggle calls and points to --dataset'
+  ok '--in over 450 KB makes zero kaggle calls and points to --dataset'
 else
-  bad '--in over 20 MB makes zero kaggle calls and points to --dataset'
+  bad '--in over 450 KB makes zero kaggle calls and points to --dataset'
+fi
+
+d=$(setup_case bigsource)
+# A big script with small inputs: caught by the whole-source check, before any push.
+{ printf '# padding\n'; head -c 700000 /dev/urandom | base64; printf '\nprint("x")\n'; } > "$d/src/job.py"
+KAGGLE_BIN="$STUB_KAGGLE" CODEX_RUNS_DIR="$d/runs" KAGGLE_LOG="$d/kaggle.log" STUB_VM="$d/vm" \
+  "$RUN" --out "$d/out" "$d/src/job.py" >/dev/null 2>"$d/err"
+expect 'kernel source over the limit exits 2' "$?" 2
+if ! grep -q 'kernels push' "$d/kaggle.log" 2>/dev/null && grep -q -- '--dataset' "$d/err"; then
+  ok 'kernel source over the limit never pushes and points to --dataset'
+else
+  bad 'kernel source over the limit never pushes and points to --dataset'
 fi
 
 echo '== 8. Every delete call across all cases targeted only cc-job-*'

@@ -179,8 +179,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Bundle --in paths and enforce the 20 MB limit before any Kaggle CLI call or run record.
-MAX_IN_BYTES=20971520
+# Bundle --in paths and enforce the size limit before any Kaggle CLI call or run record.
+# Inputs travel base64-embedded in the kernel source. Kaggle documents no limit for that source; measured
+# 2026-12-02: 339/361 KB tgz pushed fine, 1.87 MB and 5.06 MB tgz got a bare 400 from SaveKernel.
+MAX_IN_BYTES=${KAGGLE_MAX_IN_BYTES:-460800}            # 450 KB compressed --in
+MAX_SOURCE_BYTES=${KAGGLE_MAX_SOURCE_BYTES:-655360}    # 640 KB whole entry.py (inputs + script, base64)
 has_in=no
 if [ ${#IN_PATHS[@]} -gt 0 ]; then
   has_in=yes
@@ -199,7 +202,7 @@ if [ ${#IN_PATHS[@]} -gt 0 ]; then
   fi
   in_bytes=$(wc -c < "$work_tmp/in.tgz" | tr -d '[:space:]')
   if [ "$in_bytes" -gt "$MAX_IN_BYTES" ]; then
-    printf 'kaggle-gpu: --in archive (%s bytes) exceeds 20 MB limit; upload large inputs as a Kaggle dataset and pass --dataset OWNER/SLUG\n' "$in_bytes" >&2
+    printf 'kaggle-gpu: --in archive (%s bytes) exceeds the %s-byte limit for inputs embedded in the kernel (Kaggle rejects larger sources with a bare 400); upload large inputs as a private Kaggle dataset and pass --dataset OWNER/SLUG\n' "$in_bytes" "$MAX_IN_BYTES" >&2
     exit 2
   fi
 fi
@@ -598,11 +601,24 @@ if __name__ == "__main__":
     main()
 EOF
 
+# The whole kernel source (inputs + script, base64) must stay small: checked before any push.
+source_bytes=$(wc -c < "$entry_py" | tr -d '[:space:]')
+if [ "$source_bytes" -gt "$MAX_SOURCE_BYTES" ]; then
+  printf 'kaggle-gpu: kernel source is %s bytes, over the %s-byte limit (Kaggle rejects large sources with a bare 400); move inputs or big code into a private Kaggle dataset and pass --dataset OWNER/SLUG\n' "$source_bytes" "$MAX_SOURCE_BYTES" >&2
+  FAILURE=error
+  write_final_record failed 2
+  prune_records
+  exit 2
+fi
+
 # Push the private kernel.
 kaggle_run "$KAGGLE" kernels push -p "$kernel_dir" -t "$TIMEOUT" ${ACCEL_FLAGS[@]+"${ACCEL_FLAGS[@]}"} >"$work_tmp/push.log" 2>&1
 push_rc=$?
 if [ "$push_rc" -ne 0 ]; then
   cat "$work_tmp/push.log" >&2
+  if grep -q '400 Client Error' "$work_tmp/push.log"; then
+    printf 'kaggle-gpu: Kaggle refused the kernel (400). A frequent cause is a kernel source that is too large (this one: %s bytes); use --dataset for big inputs.\n' "$source_bytes" >&2
+  fi
   FAILURE=error
   write_final_record failed 1
   prune_records
