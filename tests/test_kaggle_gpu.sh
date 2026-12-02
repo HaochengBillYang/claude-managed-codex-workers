@@ -128,6 +128,14 @@ CFG
             fi
             exit 0
             ;;
+          cancelled)
+            if [ "$n" -eq 1 ]; then
+              printf '%s has status "KernelWorkerStatus.RUNNING"\n' "$kernel_id"
+            else
+              printf '%s has status "KernelWorkerStatus.CANCEL_ACKNOWLEDGED"\n' "$kernel_id"
+            fi
+            exit 0
+            ;;
           normal)
             if [ "$n" -eq 1 ]; then
               printf '%s has status "KernelWorkerStatus.QUEUED"\n' "$kernel_id"
@@ -350,6 +358,21 @@ if grep -q 'simulated remote crash' "$d/out/kaggle.log" && grep -q 'simulated re
   ok 'missing exit-code file keeps kaggle.log and prints log tail to stderr'
 else
   bad 'missing exit-code file keeps kaggle.log and prints log tail to stderr'
+fi
+
+echo '== 3b. Kaggle cancels the kernel (seen live with Blender) -> failure cancelled + hint, partial log kept'
+d=$(setup_case cancelled)
+printf 'print("hi")\n' > "$d/src/job.py"
+KAGGLE_BIN="$STUB_KAGGLE" CODEX_RUNS_DIR="$d/runs" KAGGLE_LOG="$d/kaggle.log" \
+  STUB_VM="$d/vm" STUB_STATUS_MODE=cancelled STUB_OUTPUT_MODE=no_exit_code \
+  "$RUN" --out "$d/out" "$d/src/job.py" >/dev/null 2>"$d/err"
+expect 'cancelled kernel exits 1' "$?" 1
+rec=$(ls "$d/runs"/*.json | head -n 1)
+expect 'cancelled kernel record status/failure' "$(jq -r '"\(.status) \(.failure)"' "$rec")" 'failed cancelled'
+if grep -q 'CANCELLED' "$d/err" && grep -q 'colab-gpu.sh' "$d/err" && [ -f "$d/out/kaggle.log" ]; then
+  ok 'cancelled kernel prints the hint and keeps the partial log'
+else
+  bad 'cancelled kernel prints the hint and keeps the partial log'
 fi
 
 echo '== 4. Status never completes with KAGGLE_WAIT_TIMEOUT=2 -> failure timeout, kernel deleted, <20s'

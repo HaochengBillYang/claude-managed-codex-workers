@@ -701,6 +701,10 @@ if [ "$valid_rc" != yes ]; then
     "$kernel_status" "$dl_rc" >&2
   [ -f "$out_path/kaggle.log" ] && tail -15 "$out_path/kaggle.log" >&2
   FAILURE=error
+  if [ "$kernel_status" = cancelled ]; then
+    FAILURE=cancelled
+    printf '%s\n' 'kaggle-gpu: Kaggle CANCELLED the kernel. Seen live: Kaggle cancels downloaded GPU binaries (e.g. Blender) under full load within seconds, likely abuse detection. Do not retry such a job on Kaggle; run it with colab-gpu.sh instead.' >&2
+  fi
   write_final_record failed 1
   prune_records
   exit 1
@@ -710,6 +714,10 @@ if [ "$kernel_status" = error ] || [ "$kernel_status" = cancelled ]; then
   final_rc=$script_rc
   [ "$final_rc" -eq 0 ] && final_rc=1
   FAILURE=error
+  if [ "$kernel_status" = cancelled ]; then
+    FAILURE=cancelled
+    printf '%s\n' 'kaggle-gpu: Kaggle CANCELLED the kernel. Seen live: Kaggle cancels downloaded GPU binaries (e.g. Blender) under full load within seconds, likely abuse detection. Do not retry such a job on Kaggle; run it with colab-gpu.sh instead.' >&2
+  fi
   write_final_record failed "$final_rc"
   prune_records
   exit "$final_rc"
