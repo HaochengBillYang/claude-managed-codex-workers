@@ -75,6 +75,12 @@ async function openPane($: EngineInterface) {
   return opened
 }
 
+/** Structural equality for state writes: returning the current value lets the engine skip a redraw. */
+export function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  try { return JSON.stringify(a) === JSON.stringify(b) } catch { return false }
+}
+
 async function readRenderState($: EngineInterface) {
   const [{ workers, now }, codex, gemini, claude, versionDrift, { queued }, computeSnapshot, expandedIds] = await Promise.all([
     read($, runs), read($, usage), read($, geminiUsage), read($, claudeUsage), read($, drift), read($, queue),
@@ -1362,7 +1368,7 @@ async function refreshClaudeUsage($: EngineInterface, getMeasurement: () => numb
     const snapshot = extractClaudeUsage(await $.session.usage())
     // A measurement may arrive while the snapshot is in flight.
     if (before !== getMeasurement()) return
-    await update($, claudeUsage, current => before === getMeasurement() ? snapshot : current)
+    await update($, claudeUsage, current => before === getMeasurement() && !sameValue(current, snapshot) ? snapshot : current)
     await writeClaudeUsageFile($, usageFile, snapshot)
   } catch {
     // Keep the last snapshot until a measure event or the next refresh.
@@ -1376,7 +1382,7 @@ export const register: Register = on => {
   on('session.measure', async ($, e, next) => {
     const observed = ++measurement
     const snapshot = extractClaudeUsage(e)
-    await update($, claudeUsage, current => observed === measurement ? snapshot : current).catch(() => {})
+    await update($, claudeUsage, current => observed === measurement && !sameValue(current, snapshot) ? snapshot : current).catch(() => {})
     if (observed === measurement) await writeClaudeUsageFile($, usageFile, snapshot)
     return next(e)
   })
@@ -1417,7 +1423,7 @@ export const register: Register = on => {
       try {
         const result = await $.process.run([COMPUTE_USAGE_SCRIPT], { timeoutMs: COMPUTE_TIMEOUT_MS })
         const parsed = result.exitCode === 0 ? parseCompute(result.stdout) : null
-        if (parsed) await update($, compute, () => parsed)
+        if (parsed) await update($, compute, current => sameValue(current, parsed) ? current : parsed)
       } catch {
         // Keep the last good compute snapshot; it will render as stale after 15 min.
       } finally {
@@ -1440,8 +1446,8 @@ export const register: Register = on => {
             : Promise.resolve(null),
         ])
         await notifyUsage($, snapshot, queued)
-        await update($, usage, () => snapshot)
-        await update($, geminiUsage, () => geminiSnapshot)
+        await update($, usage, current => sameValue(current, snapshot) ? current : snapshot)
+        await update($, geminiUsage, current => sameValue(current, geminiSnapshot) ? current : geminiSnapshot)
       } catch {
         pendingUsage = true
       } finally {
@@ -1498,7 +1504,10 @@ export const register: Register = on => {
             || (prior?.lostAt == null && worker.lostAt !== null)
             || (!prior && isCurrent(worker, endedAt => endedAt >= now - BAND_WINDOW) && worker.record.status !== 'running')
         })
-        await update($, runs, () => ({ now, workers }))
+        // Idle and unchanged: keep the current value, so the pane is not redrawn every second.
+        // Running workers need the new `now` (spinner, elapsed time).
+        await update($, runs, current => !workers.some(worker => worker.record.status === 'running')
+          && sameValue(current.workers, workers) ? current : { now, workers })
         if (pruneExpanded(expandedIds, workers).length !== expandedIds.length) {
           await update($, expanded, current => pruneExpanded(current, workers))
         }
@@ -1546,6 +1555,7 @@ export const register: Register = on => {
     const expandedSet = new Set(expandedIds)
     const allExpanded = visibleIds.length > 0 && visibleIds.every(id => expandedSet.has(id))
     const columns = e.props.bodyColumns
+    const focused = e.props.isFocused === true
     const longestName = Math.max(1, ...groups.flatMap(group =>
       group.workers.map(worker => Array.from(displayName(worker.record)).length)))
     const nameWidth = Math.max(1, Math.min(14, longestName, columns - 25))
@@ -1580,14 +1590,16 @@ export const register: Register = on => {
             {`codex-workers ${versionDrift.loaded} loaded, ${versionDrift.installed} installed — run /reload-plugins`}
           </Text>
         )}
-        {visibleIds.length > 0 && (
+        {visibleIds.length > 0 && (focused ? (
           <Button
             key="expand-all"
             plain
             label={clip(allExpanded ? '▾ collapse all' : '▸ expand all', columns)}
             onPress={() => update($, expanded, () => allExpanded ? [] : visibleIds)}
           />
-        )}
+        ) : (
+          <Text dimColor wrap="truncate-end">{clip('click or ctrl+x tab, then a row to expand its log', columns)}</Text>
+        ))}
         {groups.length === 0 && <Text dimColor>No Codex workers yet.</Text>}
         {groups.map(group => {
           const count = group.workers.length
@@ -1605,14 +1617,20 @@ export const register: Register = on => {
                 const label = clip('  ' + toggleGlyph + (row.startsWith('  ') ? row.slice(2) : row), columns)
                 return (
                   <Box flexDirection="column">
-                    <Button
-                      key={id}
-                      plain
-                      onPress={() => update($, expanded, ids => toggleId(ids, id))}
-                    >
-                      {/* A Text child keeps the row's look (finished rows dim) and stays findable. */}
+                    {/* Buttons only while the pane is focused: unfocused it draws plain rows (as 0.2.12),
+                        which keeps periodic redraws from flashing the screen (owner report, 0.2.13). */}
+                    {focused ? (
+                      <Button
+                        key={id}
+                        plain
+                        onPress={() => update($, expanded, ids => toggleId(ids, id))}
+                      >
+                        {/* A Text child keeps the row's look (finished rows dim) and stays findable. */}
+                        <Text wrap="truncate-end" dimColor={workerStatus(worker) !== 'running'}>{label}</Text>
+                      </Button>
+                    ) : (
                       <Text wrap="truncate-end" dimColor={workerStatus(worker) !== 'running'}>{label}</Text>
-                    </Button>
+                    )}
                     {isExpanded && expandedLogRows(worker, now, columns).map(logRow => (
                       <Box flexDirection="row">
                         {renderSegments(Text, logRow)}

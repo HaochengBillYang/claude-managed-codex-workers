@@ -16,6 +16,7 @@ import {
   kaggleLogEntries,
   logFromTail,
   pruneExpanded,
+  sameValue,
   toggleId,
   usageFileState,
   planUsageFileWrite,
@@ -1379,7 +1380,7 @@ test('pane toggles rows on press, refreshes only expanded logs, supports expand-
     requestId: 'codex-workers',
     surface: 'terminal',
     props: {
-      title: 'Codex workers', bodyColumns: 120, isFocused: false, placement: 'dock',
+      title: 'Codex workers', bodyColumns: 120, isFocused: true, placement: 'dock',
       scroll: { offset: 0, bodyRows: 30 }, view: {},
     },
   })
@@ -1464,4 +1465,131 @@ test('pane toggles rows on press, refreshes only expanded logs, supports expand-
   expect(String(await buttonText(/gem-b/))).toMatch(/▸/)
 
   await paneUi.unmount()
+})
+
+test('an unfocused pane draws plain rows and no Buttons (flicker fix)', async ($, on) => {
+  const codexRun: RunRecord = { ...RUN, id: '20261201-120000-1001', name: 'codex-a', events: '/fixtures/codex-a.events.jsonl' }
+  const geminiRun: RunRecord = {
+    ...RUN,
+    id: '20261201-120001-1002',
+    name: 'gem-b',
+    engine: 'gemini',
+    model: 'gemini-4-hydrogen-low',
+    status: 'done',
+    exit_code: 0,
+    started_at: 4950,
+    ended_at: 4985,
+    events: '/fixtures/gem-b.events.jsonl',
+    result: '/fixtures/gem-b.result',
+  }
+  let listedRuns = [codexRun, geminiRun]
+  const statCalls: string[] = []
+  let now = 5000
+  let tick = () => {}
+  let timerReady = () => {}
+  const firstTimer = new Promise<void>(resolve => { timerReady = resolve })
+
+  on('command.register', () => ({ value: { command: 'codex-workers' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: CLAUDE_USAGE }))
+  on('clock.every', () => new Promise<{ value: undefined }>(resolve => {
+    tick = () => resolve({ value: undefined })
+    timerReady()
+  }))
+  on('clock.now', () => ({ value: now * 1000 }))
+  on('fs.list', (_, e) => {
+    if (e.path === '/Users/test/.claude/codex-queue') return { value: [] }
+    return {
+      value: listedRuns.map(run => ({ name: run.id + '.json', kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false })),
+    }
+  })
+  on('fs.stat', (_, e) => {
+    statCalls.push(e.path)
+    return { value: { kind: 'file', size: 200, mtimeMs: 0, isLink: false } }
+  })
+  on('fs.read', (_, e) => {
+    if (e.path.endsWith('/.claude-plugin/plugin.json')) return { value: JSON.stringify({ version: '0.2.13' }) }
+    if (e.path === '/Users/test/.claude/plugins/installed_plugins.json') return { value: '{}' }
+    if (e.path === codexRun.events) {
+      return {
+        value: [
+          JSON.stringify({ type: 'item.completed', item: { id: 'c1', type: 'command_execution', command: "/bin/zsh -lc 'npm test'", exit_code: 2 } }),
+          JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Tests failing' } }),
+        ].join('\n'),
+      }
+    }
+    if (e.path === geminiRun.events) {
+      return {
+        value: [
+          JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'edit_file', tool_info: { parameters: { Path: 'src/lib.ts' } } } }),
+          JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'Patched ' } }),
+          JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'DONE', step_type: 'agent_response', text_delta: 'bug' } }),
+        ].join('\n'),
+      }
+    }
+    if (e.path === geminiRun.result) return { value: 'Patched bug cleanly\nDetails' }
+    const found = listedRuns.find(run => e.path.endsWith('/' + run.id + '.json'))
+    return { value: found ? JSON.stringify(found) : '' }
+  })
+  on('fs.write', () => ({ value: undefined }))
+  on('process.run', (_, e) => {
+    if (e.argv[0] === '/usr/bin/printenv') {
+      return { value: { exitCode: 0, stdout: '/Users/test\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.panes', () => ({ value: [{ id: 'codex-workers', title: 'Codex workers', isShown: true, isFocused: false, isPlaced: true }] }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await firstTimer
+  const paneUi = await $.ui.mount({
+    plugin: 'codex-workers',
+    component: 'Pane',
+    requestId: 'codex-workers',
+    surface: 'terminal',
+    props: {
+      title: 'Codex workers', bodyColumns: 120, isFocused: false, placement: 'dock',
+      scroll: { offset: 0, bodyRows: 30 }, view: {},
+    },
+  })
+
+  // What a button shows: a worker row's Text child, or the header button's label.
+  async function buttonText(pattern: RegExp) {
+    const texts = await paneUi.findAll({ type: 'Text' })
+    const row = texts.find(item => pattern.test(item.text))
+    if (row) return row.text
+    const buttons = await paneUi.findAll({ type: 'Button' })
+    const button = buttons.find(item => pattern.test(String(item.props.label ?? '')))
+    return button ? String(button.props.label) : undefined
+  }
+
+  // The engine's own press, by the Button's key (a row's key is its run id).
+  async function press(key: string) {
+    expect(await paneUi.press({ key })).not.toBe(undefined)
+    await paneUi.redraw()
+  }
+
+  async function waitForBox(text: RegExp) {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const box = await paneUi.find({ type: 'Box', text })
+      if (box) return box.text
+      await paneUi.redraw()
+    }
+    throw new Error('Missing pane box ' + text)
+  }
+
+  tick()
+  expect(await waitForBox(/codex-a/)).toContain('▸')
+  expect(await paneUi.findAll({ type: 'Button' })).toEqual([])
+  expect(await paneUi.find({ type: 'Text', text: /codex-a/ })).not.toBe(undefined)
+  expect(await paneUi.find({ type: 'Text', text: /ctrl\+x tab/ })).not.toBe(undefined)
+  await paneUi.unmount()
+})
+
+test('sameValue lets unchanged state writes keep the current value (no redraw)', () => {
+  expect(sameValue({ a: 1, b: [1, 2] }, { a: 1, b: [1, 2] })).toBe(true)
+  expect(sameValue({ a: 1 }, { a: 2 })).toBe(false)
+  expect(sameValue(null, null)).toBe(true)
+  expect(sameValue(null, { a: 1 })).toBe(false)
 })
