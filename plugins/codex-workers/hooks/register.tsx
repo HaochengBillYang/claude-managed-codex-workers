@@ -11,6 +11,7 @@ import type {
   KaggleQuotaWindow,
   LocalCompute,
   LogSegment,
+  ProgressInfo,
   RunRecord,
   RunStatus,
   UsageWindow,
@@ -18,6 +19,8 @@ import type {
   Worker,
   WorkerLog,
 } from '../types'
+
+export type { ProgressInfo }
 
 const PANE = 'codex-workers'
 const TITLE = 'Codex workers'
@@ -148,13 +151,17 @@ export async function detectDrift(
   return installed && isNewerVersion(installed, loaded) ? { loaded, installed } : null
 }
 
+function isGpuEngine(engine: RunRecord['engine']): boolean {
+  return engine === 'colab' || engine === 'kaggle'
+}
+
 export function parseRun(text: string, id: string): RunRecord | undefined {
   const run = json(text)
   if (!run || run.id !== id) return undefined
   const { name, batch, engine, effort, model, sandbox, pid, status, started_at, ended_at,
-    exit_code, events, result, brief, failure, handed_off_to, out, quota } = run
+    exit_code, events, result, brief, failure, handed_off_to, out, quota, live_log } = run
   const validEngine = engine === 'codex' || engine === 'gemini' || engine === 'colab' || engine === 'kaggle'
-  const isGpu = engine === 'colab' || engine === 'kaggle'
+  const isGpu = isGpuEngine(validEngine ? engine : undefined)
   const hasEffort = effort === 'low' || effort === 'medium' || effort === 'high'
   const hasSandbox = sandbox === 'read-only' || sandbox === 'workspace-write'
   const hasEvents = typeof events === 'string' && events.startsWith('/')
@@ -181,6 +188,7 @@ export function parseRun(text: string, id: string): RunRecord | undefined {
     ...(typeof handed_off_to === 'string' && handed_off_to ? { handed_off_to } : {}),
     ...(typeof out === 'string' && out ? { out } : {}),
     ...(typeof quota === 'string' && quota ? { quota } : {}),
+    ...(typeof live_log === 'string' && live_log ? { live_log } : {}),
   }
 }
 
@@ -417,6 +425,130 @@ export function geminiLogEntries(tail: string, cutAtStart = false): Segment[][] 
 }
 
 const MARKER_LINE = /^\s*@@[^@]+@@/
+const PROGRESS_TOKEN = /(?:^|\s)\[progress\]\s+(.+)$/
+
+type ProgressPart = { done: number; total: number; s: number | null }
+
+function parseIntField(value: string): number | undefined {
+  if (!/^\d+$/.test(value)) return undefined
+  const n = Number(value)
+  return Number.isSafeInteger(n) ? n : undefined
+}
+
+function parseFloatField(value: string): number | undefined {
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value)) return undefined
+  const n = Number(value)
+  return Number.isFinite(n) && n >= 0 ? n : undefined
+}
+
+/** Parse `[progress]` status lines from a live log into aggregated progress and ETA. */
+export function parseProgress(text: string, cutAtStart = false): ProgressInfo | null {
+  const lines = text.split(/\r?\n/)
+  const parts = new Map<string, ProgressPart>()
+  let stage: string | null = null
+
+  for (let index = Number(cutAtStart); index < lines.length; index += 1) {
+    const raw = lines[index] ?? ''
+    if (MARKER_LINE.test(raw)) continue
+    const match = raw.match(PROGRESS_TOKEN)
+    if (!match) continue
+    const fieldsText = match[1]?.trim() ?? ''
+    if (!fieldsText) continue
+
+    let part = 'main'
+    let doneRaw: string | undefined
+    let totalRaw: string | undefined
+    let sRaw: string | undefined
+    let stageRaw: string | undefined
+
+    for (const token of fieldsText.split(/\s+/)) {
+      const eq = token.indexOf('=')
+      if (eq <= 0) continue
+      const key = token.slice(0, eq)
+      const value = token.slice(eq + 1)
+      switch (key) {
+        case 'part': if (value) part = value; break
+        case 'done': doneRaw = value; break
+        case 'total': totalRaw = value; break
+        case 's': sRaw = value; break
+        case 'stage': if (value) stageRaw = value; break
+      }
+    }
+
+    if (doneRaw === undefined && totalRaw === undefined) {
+      if (sRaw === undefined && stageRaw !== undefined) stage = stageRaw
+      continue
+    }
+
+    const done = doneRaw !== undefined ? parseIntField(doneRaw) : undefined
+    const total = totalRaw !== undefined ? parseIntField(totalRaw) : undefined
+    if (done === undefined || total === undefined || total <= 0) continue
+
+    const s = sRaw !== undefined ? parseFloatField(sRaw) ?? null : null
+    parts.set(part, { done, total, s })
+    if (stageRaw !== undefined) stage = stageRaw
+  }
+
+  if (parts.size === 0) {
+    return stage !== null ? { done: null, total: null, pct: null, etaSeconds: null, stage } : null
+  }
+
+  let done = 0
+  let total = 0
+  let maxEta: number | null = null
+  for (const p of parts.values()) {
+    done += p.done
+    total += p.total
+    if (p.s !== null) {
+      const eta = Math.max(0, p.total - p.done) * p.s
+      if (maxEta === null || eta > maxEta) maxEta = eta
+    }
+  }
+
+  return {
+    done,
+    total,
+    pct: Math.floor((100 * done) / total),
+    etaSeconds: maxEta !== null ? Math.round(maxEta) : null,
+    stage,
+  }
+}
+
+function formatProgressEta(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds))
+  if (total >= 3600) {
+    const hours = Math.floor(total / 3600)
+    const minutes = Math.floor((total % 3600) / 60)
+    return hours + 'h' + String(minutes).padStart(2, '0') + 'm'
+  }
+  const minutes = Math.floor(total / 60)
+  return minutes + ':' + String(total % 60).padStart(2, '0')
+}
+
+/** Format parsed progress as `"<stage> · <done>/<total> · <pct>% · ETA <m>:<ss>"`, omitting unknown parts. */
+export function formatProgress(progress: ProgressInfo | null): string {
+  if (!progress) return ''
+  const parts: string[] = []
+  if (progress.stage) parts.push(progress.stage)
+  if (progress.done !== null && progress.total !== null) parts.push(`${progress.done}/${progress.total}`)
+  if (progress.pct !== null) parts.push(`${progress.pct}%`)
+  if (progress.etaSeconds !== null) parts.push('ETA ' + formatProgressEta(progress.etaSeconds))
+  return parts.join(' · ')
+}
+
+/** Derive the single-line activity label for a running GPU worker from its live log tail. */
+export function activityFromLiveLog(tail: string, cutAtStart = false): string | undefined {
+  const progress = formatProgress(parseProgress(tail, cutAtStart))
+  if (progress) return progress
+  const lines = tail.split(/\r?\n/)
+  for (let index = lines.length - 1; index >= Number(cutAtStart); index -= 1) {
+    const raw = lines[index] ?? ''
+    if (MARKER_LINE.test(raw)) continue
+    const line = cleanLine(raw).trim()
+    if (line) return line
+  }
+  return undefined
+}
 
 function textToLogEntries(lines: string[]): Segment[][] {
   const entries: Segment[][] = []
@@ -481,7 +613,8 @@ export function kaggleLogEntries(tail: string, cutAtStart = false): Segment[][] 
 
 export function logFromTail(record: RunRecord, path: string, tail: string, cutAtStart: boolean): WorkerLog {
   const basename = path.split('/').pop() ?? path
-  const entries = record.engine === 'colab' ? colabLogEntries(tail, cutAtStart)
+  const isLivePlain = isGpuEngine(record.engine) && (path === record.live_log || basename === 'live.log')
+  const entries = record.engine === 'colab' || isLivePlain ? colabLogEntries(tail, cutAtStart)
     : record.engine === 'kaggle' ? kaggleLogEntries(tail, cutAtStart)
     : record.engine === 'gemini' ? geminiLogEntries(tail, cutAtStart)
     : codexLogEntries(tail, cutAtStart)
@@ -662,11 +795,10 @@ export function formatClaudeReset(resetsAt: string | null, nowMs: number): strin
 }
 
 function logPathForWorker(record: RunRecord): string | undefined {
-  if (record.engine === 'colab') {
-    return record.out ? record.out.replace(/\/+$/, '') + '/colab.log' : undefined
-  }
-  if (record.engine === 'kaggle') {
-    return record.out ? record.out.replace(/\/+$/, '') + '/kaggle.log' : undefined
+  if (isGpuEngine(record.engine)) {
+    if (record.status === 'running' && record.live_log) return record.live_log
+    const file = record.engine === 'colab' ? '/colab.log' : '/kaggle.log'
+    return record.out ? record.out.replace(/\/+$/, '') + file : undefined
   }
   return record.events
 }
@@ -699,7 +831,7 @@ async function readWorker(
   checkLiveness: boolean, isExpanded: boolean,
 ): Promise<Worker> {
   const previous = prior?.record.pid === record.pid ? prior : undefined
-  const isGpu = record.engine === 'colab' || record.engine === 'kaggle'
+  const isGpu = isGpuEngine(record.engine)
   const logPath = isExpanded ? logPathForWorker(record) : undefined
 
   if (record.status !== 'running') {
@@ -732,8 +864,10 @@ async function readWorker(
       const chunk = await readTail($, logPath).catch(() => undefined)
       if (chunk) {
         log = logFromTail(record, logPath, chunk.tail, chunk.cutAtStart)
-        if (!isGpu && lostAt === null) {
-          activity = activityFromEvents(chunk.tail, chunk.cutAtStart)
+        if (lostAt === null) {
+          activity = isGpu
+            ? (record.live_log ? activityFromLiveLog(chunk.tail, chunk.cutAtStart) : undefined)
+            : activityFromEvents(chunk.tail, chunk.cutAtStart)
         }
       } else {
         log = { lines: [], earlier: 0, basename: '' }
@@ -741,8 +875,13 @@ async function readWorker(
     } else {
       log = { lines: [], earlier: 0, basename: '' }
     }
-  } else if (lostAt === null && record.events) {
-    activity = await readActivity($, record.events).catch(() => undefined)
+  } else if (lostAt === null) {
+    if (isGpu && record.live_log) {
+      const chunk = await readTail($, record.live_log).catch(() => undefined)
+      if (chunk) activity = activityFromLiveLog(chunk.tail, chunk.cutAtStart)
+    } else if (!isGpu && record.events) {
+      activity = await readActivity($, record.events).catch(() => undefined)
+    }
   }
 
   return {
@@ -869,7 +1008,7 @@ export function expandedLogRows(worker: Worker, now: number, columns: number): S
     const rows: Segment[][] = []
     const log = worker.log
     if (log?.waiting || (!log && worker.record.status === 'running'
-      && (worker.record.engine === 'colab' || worker.record.engine === 'kaggle') && !worker.record.out)) {
+      && isGpuEngine(worker.record.engine) && !worker.record.out && !worker.record.live_log)) {
       rows.push(clipRow([{ text: LOG_INDENT + 'waiting for output…', dimColor: true }], columns))
     } else if (!log || log.lines.length === 0) {
       rows.push(clipRow([{ text: LOG_INDENT + 'no log yet', dimColor: true }], columns))

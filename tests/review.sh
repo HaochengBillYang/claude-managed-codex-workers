@@ -81,6 +81,7 @@ check "Claude budget tests" bash tests/test_claude_budget.sh
 check "Gemini run wrapper tests" bash tests/test_gemini_run.sh
 check "Gemini usage tests" bash tests/test_gemini_usage.sh
 check "handoff brief tests" bash tests/test_handoff_brief.sh
+check "job progress parser tests" bash tests/test_job_progress.sh
 check "Colab LLM batch runner tests" bash tests/test_colab_llm.sh
 check "Colab GPU runner tests" bash tests/test_colab_gpu.sh
 check "Kaggle usage tests" bash tests/test_kaggle_usage.sh

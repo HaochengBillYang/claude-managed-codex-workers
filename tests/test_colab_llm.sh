@@ -104,6 +104,7 @@ case $sub in
     case ${STUB_MODE:-ok} in
       ok)
         while IFS= read -r line; do
+          [ -n "$line" ] || continue
           mark "$(jq -c '{id: .id, response: ("ans:" + (.id | tostring)), eval_tokens: 12, seconds: 0.4}' <<<"$line")"
         done < "$STUB_VM/in.jsonl"
         exit 0
@@ -127,10 +128,12 @@ case $sub in
         exit 0
         ;;
       fail_exec)
+        echo '[progress] done=1 total=3 s=2 stage=answer'
         echo "remote kernel died mid-run" >&2
         exit 1
         ;;
       sleep_exec)
+        printf '%s\n' '@@COLAB_LLM_OUT@@ unused' 'stream ready'
         trap ': > "${EXEC_TERM_MARKER:-/dev/null}"; exit 143' TERM
         : > "${READY_MARKER:-/dev/null}"
         _n=0; while [ $_n -lt 600 ]; do sleep 0.1; _n=$((_n+1)); done  # bounded: ends itself after ~60 s
@@ -172,6 +175,14 @@ setup_case() {
   echo "$dir"
 }
 
+# shellcheck source=job-live-log-test-common.sh
+. "$REPO/tests/job-live-log-test-common.sh"
+setup_live_log_process_checks
+
+live_relay_pids() {
+  live_log_processes "$1/out.jsonl.live.log.test-pids" "$1/out.jsonl.live.log"
+}
+
 echo '== 1. Happy path: 3 prompts -> 3 answers in order, record done/null, exit 0'
 d=$(setup_case happy)
 cat > "$d/in.jsonl" <<'EOF'
@@ -185,6 +196,9 @@ COLAB_BIN="$STUB_COLAB" CODEX_RUNS_DIR="$d/runs" COLAB_LOG="$d/colab.log" \
   "$RUN" "$d/in.jsonl" "$d/out.jsonl" >/dev/null 2>"$d/err"
 rc=$?
 expect 'happy path exits 0' "$rc" 0
+expect 'live log has all three output lines and no answer markers' \
+  "$(cat "$d/out.jsonl.live.log")" "$(printf 'noise before\nnoise before\nnoise before')"
+expect 'normal exit leaves no live-log processes' "$(live_relay_pids "$d")" ''
 expect 'happy path writes 3 lines to out.jsonl' "$(wc -l < "$d/out.jsonl" | tr -d ' ')" 3
 expect 'happy path preserves order and fields' \
   "$(jq -c '[.id, .response, .eval_tokens, .seconds]' "$d/out.jsonl" | tr '\n' '|')" \
@@ -320,6 +334,9 @@ COLAB_BIN="$STUB_COLAB" CODEX_RUNS_DIR="$d/runs" COLAB_LOG="$d/colab.log" \
   "$RUN" "$d/in.jsonl" "$d/out.jsonl" >/dev/null 2>"$d/err"
 rc=$?
 if [ "$rc" -ne 0 ]; then ok "exec failure exits nonzero (rc=$rc)"; else bad 'exec failure exits nonzero (got 0)'; fi
+expect 'failure leaves no live-log processes' "$(live_relay_pids "$d")" ''
+expect 'failure ends stderr with last progress' \
+  "$(tail -n 1 "$d/err")" 'last progress: answer · 1/3 · 33% · ETA 0:04'
 expect 'exec failure record status/failure' \
   "$(jq -r '"\(.status) \(.failure)"' "$d/runs"/*.json)" 'failed error'
 created_sess=$(sed -n 's/.* new -s \([^ ]*\).*/\1/p' "$d/colab.log" | head -n 1)
@@ -346,13 +363,21 @@ runner_pid=$!
 
 ready=no
 for ((i=0; i<100; i++)); do
-  if [ -e "$d/ready" ]; then ready=yes; break; fi
+  if [ -e "$d/ready" ] && grep -q 'stream ready' "$d/out.jsonl.live.log" 2>/dev/null; then
+    ready=yes
+    break
+  fi
   sleep 0.05
 done
 expect 'runner reaches exec before SIGTERM' "$ready" yes
+expect 'running record contains the absolute live log path' \
+  "$(jq -r '"\(.status) \(.live_log)"' "$d/runs"/*.json)" "running $d/out.jsonl.live.log"
+expect_live_log_running "$d/out.jsonl.live.log.test-pids" "$d/out.jsonl.live.log"
+expect 'running live log omits the answer marker' "$(cat "$d/out.jsonl.live.log")" 'stream ready'
 kill -TERM "$runner_pid"
 wait "$runner_pid"
 rc=$?
+expect 'SIGTERM leaves no live-log processes' "$(live_relay_pids "$d")" ''
 if [ "$rc" -ne 0 ]; then ok "SIGTERM exits nonzero (rc=$rc)"; else bad 'SIGTERM exits nonzero (got 0)'; fi
 expect 'exec child received SIGTERM' "$( [ -e "$d/exec.term" ] && echo yes || echo no )" yes
 created_sess=$(sed -n 's/.* new -s \([^ ]*\).*/\1/p' "$d/colab.log" | head -n 1)

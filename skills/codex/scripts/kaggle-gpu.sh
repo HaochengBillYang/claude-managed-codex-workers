@@ -3,6 +3,8 @@
 set -u
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=job-live-log.sh
+. "$SCRIPT_DIR/job-live-log.sh"
 
 ACCEL_TYPE=
 ACCEL_VAL=
@@ -163,12 +165,15 @@ fi
 
 work_tmp=$(mktemp -d "${TMPDIR:-/tmp}/kaggle-gpu.XXXXXX") || exit 1
 KAGGLE_CHILD_PID=
+log_follower_pid=
+log_started_at=0
 kernel_pushed=no
 KAGGLE=
 KAGGLE_TOKEN=
 KERNEL_ID=
 
 cleanup() {
+  if [ -n "$log_follower_pid" ] || [ -n "$LIVE_LOG_PID" ]; then stop_log_follower; fi
   delete_kernel
   rm -rf -- "$work_tmp"
 }
@@ -220,19 +225,33 @@ kaggle_run() {
   return "$rc"
 }
 
-kaggle_kill_children() {
-  if [ -n "${KAGGLE_CHILD_PID:-}" ]; then
-    local deadline=$((SECONDS + 5))
-    kill -TERM "$KAGGLE_CHILD_PID" 2>/dev/null
-    while kill -0 "$KAGGLE_CHILD_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
-      sleep 0.1
-    done
-    if kill -0 "$KAGGLE_CHILD_PID" 2>/dev/null; then
-      kill -KILL "$KAGGLE_CHILD_PID" 2>/dev/null
-    fi
-    wait "$KAGGLE_CHILD_PID" 2>/dev/null
-    KAGGLE_CHILD_PID=
+kaggle_stop_child() {
+  local pid=$1 deadline=$((SECONDS + 5))
+  [ -n "$pid" ] || return 0
+  kill -TERM "$pid" 2>/dev/null
+  while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+    sleep 0.1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null
   fi
+  wait "$pid" 2>/dev/null
+}
+
+start_log_follower() {
+  log_started_at=$SECONDS
+  LIVE_LOG_STARTING=yes
+  if job_live_log_open '^@@KAGGLE_JOB_EXIT@@'; then
+    KAGGLE_API_TOKEN="$KAGGLE_TOKEN" "$KAGGLE" kernels logs -f "$KERNEL_ID" >&8 8>&- 2>/dev/null &
+    log_follower_pid=$!
+  fi
+  job_live_log_started
+}
+
+stop_log_follower() {
+  kaggle_stop_child "$log_follower_pid"
+  log_follower_pid=
+  job_live_log_wait
 }
 
 delete_kernel() {
@@ -264,6 +283,9 @@ else
 fi
 mkdir -p -- "$out_path" || exit 1
 
+live_log="$out_path/live.log"
+: > "$live_log" || exit 1
+
 mkdir -p -- "$RUNS_DIR" || exit 1
 timestamp=$(date '+%Y%m%d-%H%M%S %s') || exit 1
 id=${timestamp% *}-$$
@@ -285,14 +307,14 @@ write_record() {
     --arg status "$1" --argjson exit_code "$2" \
     --argjson started_at "$started_at" --argjson ended_at "$3" \
     --arg failure "${FAILURE:-}" \
-    --arg out "$out_path" \
+    --arg out "$out_path" --arg live_log "$live_log" \
     --arg kernel "${KERNEL_ID:-}" \
     --arg quota "${QUOTA_STATUS:-}" \
     '{
       $id, $name, $batch, $brief, $workdir, $engine, $model, $pid,
       $status, $exit_code, $started_at, $ended_at,
       failure: (if $failure == "" then null else $failure end),
-      $out,
+      $out, $live_log,
       kernel: (if $kernel == "" then null else $kernel end),
       quota: (if $quota == "" then null else $quota end)
     }' > "$record.tmp" && mv -f -- "$record.tmp" "$record"
@@ -304,6 +326,7 @@ write_final_record() {
     printf 'kaggle-gpu: failed to write final record %s (status %s)\n' "$record" "$1" >&2
     exit 1
   fi
+  case $1 in failed|killed) job_print_last_progress ;; esac
 }
 
 prune_records() (
@@ -324,8 +347,14 @@ prune_records() (
 )
 
 on_signal() {
+  if [ "$LIVE_LOG_STARTING" = yes ]; then
+    LIVE_LOG_INTERRUPTED=yes
+    return
+  fi
   trap '' INT TERM HUP
-  kaggle_kill_children
+  kaggle_stop_child "$KAGGLE_CHILD_PID"
+  KAGGLE_CHILD_PID=
+  stop_log_follower
   delete_kernel
   rm -rf -- "$work_tmp"
   FAILURE=killed
@@ -580,6 +609,7 @@ if [ "$push_rc" -ne 0 ]; then
   exit 1
 fi
 kernel_pushed=yes
+start_log_follower
 
 # Poll status until terminal state or overall wall limit.
 poll_interval=${KAGGLE_POLL:-30}
@@ -612,6 +642,7 @@ while :; do
   else
     if grep -qiE 'authentication required|sign in|unauthorized' "$work_tmp/status.log"; then
       cat "$work_tmp/status.log" >&2
+      stop_log_follower
       delete_kernel
       FAILURE=error
       write_final_record failed 1
@@ -623,11 +654,18 @@ while :; do
 
   if [ "$SECONDS" -ge "$deadline" ]; then
     printf 'kaggle-gpu: timed out after %ss waiting for kernel %s\n' "$wait_timeout" "$KERNEL_ID" >&2
+    stop_log_follower
     delete_kernel
     FAILURE=timeout
     write_final_record failed 124
     prune_records
     exit 124
+  fi
+
+  if [ "$((SECONDS - log_started_at))" -ge 30 ] &&
+     { [ -z "$log_follower_pid" ] || ! kill -0 "$log_follower_pid" 2>/dev/null; }; then
+    stop_log_follower
+    start_log_follower
   fi
 
   rem=$((deadline - SECONDS))
@@ -640,6 +678,7 @@ while :; do
     KAGGLE_CHILD_PID=
   fi
 done
+stop_log_follower
 
 # Download outputs and logs into temp dir, then deliver to --out.
 dl_dir="$work_tmp/dl"

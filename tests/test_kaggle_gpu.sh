@@ -40,6 +40,7 @@ export PATH="$TEMP/bin:$PATH"
 # - kernels push -> copies folder to $STUB_VM/pushed
 # - kernels status -> queued -> running -> complete (or error / hang per STUB_STATUS_MODE)
 # - kernels output -> runs REAL pushed entry.py locally with python3 and JOB_ROOT/JOB_WORK into $STUB_VM
+# - kernels logs -f -> streams stub output and blocks for up to 60s
 # - kernels delete -> logs
 STUB_KAGGLE="$TEMP/bin/stub-kaggle"
 cat > "$STUB_KAGGLE" <<'EOF'
@@ -184,6 +185,17 @@ CFG
         exit 0
         ;;
       logs)
+        if [ "${1:-}" = -f ]; then
+          printf '%s\n' "$$" >> "$STUB_VM/log-follower.test-pids"
+          printf '%s\n' 'stream started' '[progress] done=2 total=5 s=3 stage=render' \
+            '@@KAGGLE_JOB_EXIT@@ 0' 'stream ready'
+          sleeper=
+          trap 'kill "${sleeper:-$!}" 2>/dev/null; wait "${sleeper:-$!}" 2>/dev/null; exit 143' TERM
+          sleep 60 >/dev/null 2>&1 &
+          sleeper=$!
+          wait "$sleeper"
+          exit 0
+        fi
         kernel_id=${1:-}
         printf 'Kernel logs for %s\n' "$kernel_id"
         exit 0
@@ -214,6 +226,18 @@ setup_case() {
   rm -rf -- "$dir"
   mkdir -p -- "$dir/runs" "$dir/vm" "$dir/src"
   echo "$dir"
+}
+
+# shellcheck source=job-live-log-test-common.sh
+. "$REPO/tests/job-live-log-test-common.sh"
+setup_live_log_process_checks
+
+live_relay_pids() {
+  live_log_processes "$1/out/live.log.test-pids" "$1/out/live.log"
+}
+
+live_follower_pids() {
+  live_log_processes "$1/vm/log-follower.test-pids" "$STUB_KAGGLE kernels logs -f "
 }
 
 echo '== 1. Happy path: --in file + dir, args, $JOB_OUT -> --out, T4x2, private, deleted, no token leaked'
@@ -250,6 +274,9 @@ KAGGLE_BIN="$STUB_KAGGLE" CODEX_RUNS_DIR="$d/runs" KAGGLE_LOG="$d/kaggle.log" \
   "$d/src/job.py" --epochs 5 "hi world" >/dev/null 2>"$d/err"
 rc=$?
 expect 'happy path exits 0' "$rc" 0
+expect 'live log has streamed lines and no exit marker' \
+  "$(cat "$d/out/live.log")" "$(printf 'stream started\n[progress] done=2 total=5 s=3 stage=render\nstream ready')"
+expect 'normal exit leaves no live-log processes' "$(live_relay_pids "$d"; live_follower_pids "$d")" ''
 expect 'output summary.txt contains inputs and args' \
   "$(cat "$d/out/summary.txt" 2>/dev/null)" 'alpha=file-content;beta=dir-content;args=--epochs,5,hi world'
 expect 'nested output file appears in --out' "$(cat "$d/out/nested/artifact.txt" 2>/dev/null)" 'ok'
@@ -351,6 +378,8 @@ KAGGLE_BIN="$STUB_KAGGLE" CODEX_RUNS_DIR="$d/runs" KAGGLE_LOG="$d/kaggle.log" \
   "$RUN" --out "$d/out" "$d/src/job.py" >/dev/null 2>"$d/err"
 rc=$?
 expect 'missing exit-code file exits 1' "$rc" 1
+expect 'terminal kernel failure leaves no live-log processes' \
+  "$(live_relay_pids "$d"; live_follower_pids "$d")" ''
 rec=$(ls "$d/runs"/*.json | head -n 1)
 expect 'missing exit-code file record status/failure/exit_code' \
   "$(jq -r '"\(.status) \(.failure) \(.exit_code)"' "$rec")" 'failed error 1'
@@ -386,6 +415,9 @@ rc=$?
 t1=$(date +%s)
 elapsed=$((t1 - t0))
 if [ "$rc" -ne 0 ]; then ok "timeout exits nonzero (rc=$rc)"; else bad 'timeout exits nonzero (got 0)'; fi
+expect 'failure leaves no live-log processes' "$(live_relay_pids "$d"; live_follower_pids "$d")" ''
+expect 'failure ends stderr with last progress' \
+  "$(tail -n 1 "$d/err")" 'last progress: render · 2/5 · 40% · ETA 0:09'
 rec=$(ls "$d/runs"/*.json | head -n 1)
 expect 'timeout record status/failure' \
   "$(jq -r '"\(.status) \(.failure)"' "$rec")" 'failed timeout'
@@ -460,13 +492,21 @@ KAGGLE_BIN="$STUB_KAGGLE" CODEX_RUNS_DIR="$d/runs" KAGGLE_LOG="$d/kaggle.log" \
 runner_pid=$!
 ready=no
 for ((i=0; i<100; i++)); do
-  if [ -e "$d/ready" ]; then ready=yes; break; fi
+  if [ -e "$d/ready" ] && grep -q 'stream ready' "$d/out/live.log" 2>/dev/null; then
+    ready=yes
+    break
+  fi
   sleep 0.05
 done
 expect 'runner reaches polling before SIGTERM' "$ready" yes
+expect 'running record contains the absolute live log path' \
+  "$(jq -r '"\(.status) \(.live_log)"' "$d/runs"/*.json)" "running $d/out/live.log"
+expect_live_log_running "$d/out/live.log.test-pids" "$d/out/live.log"
+expect_live_log_running "$d/vm/log-follower.test-pids" "$STUB_KAGGLE kernels logs -f "
 kill -TERM "$runner_pid"
 wait "$runner_pid"
 rc=$?
+expect 'SIGTERM leaves no live-log processes' "$(live_relay_pids "$d"; live_follower_pids "$d")" ''
 expect 'SIGTERM exits 130' "$rc" 130
 rec=$(ls "$d/runs"/*.json | head -n 1)
 expect 'SIGTERM record status/failure/exit_code' \

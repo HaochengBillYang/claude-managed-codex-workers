@@ -23,6 +23,15 @@ export type RunRecord = {
   handed_off_to?: string
   out?: string
   quota?: string
+  live_log?: string
+}
+
+export type ProgressInfo = {
+  done: number | null
+  total: number | null
+  pct: number | null
+  etaSeconds: number | null
+  stage: string | null
 }
 
 export type LogSegment = { text: string; color?: 'yellow' | 'red'; dimColor?: boolean }

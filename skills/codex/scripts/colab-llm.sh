@@ -5,6 +5,8 @@ set -u
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=colab-common.sh
 . "$SCRIPT_DIR/colab-common.sh"
+# shellcheck source=job-live-log.sh
+. "$SCRIPT_DIR/job-live-log.sh"
 
 MODEL_ARG=
 THINK=false
@@ -126,6 +128,9 @@ out_path=$out_dir/${out_file##*/}
 name=${in_file##*/}
 name=${name%.jsonl}
 
+live_log="$out_path.live.log"
+: > "$live_log" || exit 1
+
 mkdir -p -- "$RUNS_DIR" || exit 1
 timestamp=$(date '+%Y%m%d-%H%M%S %s') || exit 1
 id=${timestamp% *}-$$
@@ -146,12 +151,12 @@ write_record() {
     --argjson started_at "$started_at" --argjson ended_at "$3" \
     --arg failure "${FAILURE:-}" \
     --argjson prompts "$prompt_count" --argjson answered "$answered_count" \
-    --arg out "$out_path" \
+    --arg out "$out_path" --arg live_log "$live_log" \
     '{
       $id, $name, $batch, $brief, $workdir, $engine, $model, $pid,
       $status, $exit_code, $started_at, $ended_at,
       failure: (if $failure == "" then null else $failure end),
-      $prompts, $answered, $out
+      $prompts, $answered, $out, $live_log
     }' > "$record.tmp" && mv -f -- "$record.tmp" "$record"
 }
 
@@ -161,6 +166,7 @@ write_final_record() {
     printf 'colab-llm: failed to write final record %s (status %s)\n' "$record" "$1" >&2
     exit 1
   fi
+  case $1 in failed|killed) job_print_last_progress ;; esac
 }
 
 prune_records() {
@@ -180,13 +186,19 @@ stop_session() {
 }
 
 cleanup() {
+  job_live_log_wait
   stop_session
   rm -rf -- "$work_tmp"
 }
 
 on_signal() {
+  if [ "$LIVE_LOG_STARTING" = yes ]; then
+    LIVE_LOG_INTERRUPTED=yes
+    return
+  fi
   trap '' INT TERM HUP
   colab_kill_children
+  job_live_log_wait
   stop_session
   rm -rf -- "$work_tmp"
   FAILURE=killed
@@ -378,7 +390,7 @@ fi
 session_created=yes
 
 exec_log="$work_tmp/exec.log"
-colab_run "$COLAB" exec -s "$SESSION" -f "$remote_py" --timeout "$TIMEOUT" > "$exec_log" 2>&1
+colab_exec_logged "$exec_log" '^@@COLAB_LLM_OUT@@' -s "$SESSION" -f "$remote_py" --timeout "$TIMEOUT"
 exec_rc=$?
 stop_session
 

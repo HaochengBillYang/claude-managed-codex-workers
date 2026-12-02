@@ -113,10 +113,12 @@ case $sub in
         ;;
       crash_no_marker)
         echo "Starting driver..."
+        echo '[progress] done=1 total=4 s=2 stage=render'
         echo "Traceback: simulated abrupt crash"
         exit 0
         ;;
       sleep_exec)
+        printf '%s\n' '@@COLAB_GPU_EXIT@@ 0' 'stream ready'
         trap ': > "${EXEC_TERM_MARKER:-/dev/null}"; exit 143' TERM
         : > "${READY_MARKER:-/dev/null}"
         _n=0; while [ $_n -lt 600 ]; do sleep 0.1; _n=$((_n+1)); done  # bounded: ends itself after ~60 s
@@ -170,6 +172,14 @@ setup_case() {
   echo "$dir"
 }
 
+# shellcheck source=job-live-log-test-common.sh
+. "$REPO/tests/job-live-log-test-common.sh"
+setup_live_log_process_checks
+
+live_relay_pids() {
+  live_log_processes "$1/out/live.log.test-pids" "$1/out/live.log"
+}
+
 echo '== 1. Happy path: --in file + dir, args, $JOB_OUT -> --out, record done with model T4'
 d=$(setup_case happy)
 mkdir -p "$d/inputs/sub"
@@ -205,6 +215,9 @@ COLAB_BIN="$STUB_COLAB" CODEX_RUNS_DIR="$d/runs" COLAB_LOG="$d/colab.log" \
   "$d/src/job.py" --epochs 5 "hi world" >/dev/null 2>"$d/err"
 rc=$?
 expect 'happy path exits 0' "$rc" 0
+expect 'live log matches remote output with both marker lines removed' \
+  "$(cat "$d/out/live.log")" "$(grep -v '^@@COLAB_GPU_' "$d/out/colab.log")"
+expect 'normal exit leaves no live-log processes' "$(live_relay_pids "$d")" ''
 expect 'output summary.txt contains inputs and args' \
   "$(cat "$d/out/summary.txt" 2>/dev/null)" 'alpha=file-content;beta=dir-content;args=--epochs,5,hi world'
 expect 'nested output file appears in --out' "$(cat "$d/out/nested/artifact.txt" 2>/dev/null)" 'ok'
@@ -286,6 +299,9 @@ COLAB_BIN="$STUB_COLAB" CODEX_RUNS_DIR="$d/runs" COLAB_LOG="$d/colab.log" \
   "$RUN" --out "$d/out" "$d/src/job.py" >/dev/null 2>"$d/err"
 rc=$?
 expect 'missing marker exits 1' "$rc" 1
+expect 'failure leaves no live-log processes' "$(live_relay_pids "$d")" ''
+expect 'failure ends stderr with last progress' \
+  "$(tail -n 1 "$d/err")" 'last progress: render · 1/4 · 25% · ETA 0:06'
 rec=$(ls "$d/runs"/*.json | head -n 1)
 expect 'missing marker record status/failure/exit_code' \
   "$(jq -r '"\(.status) \(.failure) \(.exit_code)"' "$rec")" 'failed error 1'
@@ -347,13 +363,21 @@ COLAB_BIN="$STUB_COLAB" CODEX_RUNS_DIR="$d/runs" COLAB_LOG="$d/colab.log" \
 runner_pid=$!
 ready=no
 for ((i=0; i<100; i++)); do
-  if [ -e "$d/ready" ]; then ready=yes; break; fi
+  if [ -e "$d/ready" ] && grep -q 'stream ready' "$d/out/live.log" 2>/dev/null; then
+    ready=yes
+    break
+  fi
   sleep 0.05
 done
 expect 'runner reaches exec before SIGTERM' "$ready" yes
+expect 'running record contains the absolute live log path' \
+  "$(jq -r '"\(.status) \(.live_log)"' "$d/runs"/*.json)" "running $d/out/live.log"
+expect_live_log_running "$d/out/live.log.test-pids" "$d/out/live.log"
+expect 'running live log omits the exit marker' "$(cat "$d/out/live.log")" 'stream ready'
 kill -TERM "$runner_pid"
 wait "$runner_pid"
 rc=$?
+expect 'SIGTERM leaves no live-log processes' "$(live_relay_pids "$d")" ''
 expect 'SIGTERM exits 130' "$rc" 130
 expect 'exec child received SIGTERM' "$( [ -e "$d/exec.term" ] && echo yes || echo no )" yes
 created_sess=$(sed -n 's/.* new -s \([^ ]*\).*/\1/p' "$d/colab.log" | head -n 1)

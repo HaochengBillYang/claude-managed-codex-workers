@@ -3,6 +3,7 @@ import type { SessionUsage } from 'claude-code'
 import {
   LOG_LINES,
   activityFromEvents,
+  activityFromLiveLog,
   applyLiveness,
   bandCounts,
   claudeUsageFile,
@@ -11,6 +12,7 @@ import {
   computeFooterRows,
   detectDrift,
   expandedLogRows,
+  formatProgress,
   geminiLogEntries,
   isNewerVersion,
   kaggleLogEntries,
@@ -26,6 +28,7 @@ import {
   groupWorkers,
   layoutBand,
   parseCompute,
+  parseProgress,
   parseRun,
   parseUsage,
   percentColor,
@@ -1592,4 +1595,302 @@ test('sameValue lets unchanged state writes keep the current value (no redraw)',
   expect(sameValue({ a: 1 }, { a: 2 })).toBe(false)
   expect(sameValue(null, null)).toBe(true)
   expect(sameValue(null, { a: 1 })).toBe(false)
+})
+
+test('parseProgress and formatProgress handle the shared fixture and edge cases', () => {
+  const sharedFixture = [
+    'setup line',
+    '[progress] stage=bake',
+    '[progress] part=gpu0 done=10 total=90 s=2.0 stage=render',
+    '[progress] part=gpu1 done=12 total=90 s=1.5 stage=render',
+    'noise [progress] broken done=x',
+    '[progress] part=gpu0 done=30 total=90 s=1.8 stage=render',
+  ].join('\n')
+  const parsed = parseProgress(sharedFixture)
+  expect(parsed).toEqual({ done: 42, total: 180, pct: 23, etaSeconds: 117, stage: 'render' })
+  expect(formatProgress(parsed)).toBe('render · 42/180 · 23% · ETA 1:57')
+
+  // None / no progress lines
+  expect(parseProgress('')).toBe(null)
+  expect(parseProgress('plain line\nanother line')).toBe(null)
+  expect(formatProgress(null)).toBe('')
+
+  // No s (ETA unknown) and unknown keys ignored
+  const noEta = parseProgress('[progress] part=gpu0 frame=61 done=30 total=90 stage=render')
+  expect(noEta).toEqual({ done: 30, total: 90, pct: 33, etaSeconds: null, stage: 'render' })
+  expect(formatProgress(noEta)).toBe('render · 30/90 · 33%')
+
+  // No stage and no s
+  expect(formatProgress(parseProgress('[progress] done=1 total=3'))).toBe('1/3 · 33%')
+
+  // Part updates without s drop s for that part; ETA only counts parts with s
+  const mixedEta = parseProgress([
+    '[progress] part=a done=10 total=50 s=2.0 stage=train',
+    '[progress] part=b done=10 total=50 s=1.0 stage=train',
+    '[progress] part=a done=20 total=50',
+  ].join('\n'))
+  expect(mixedEta).toEqual({ done: 30, total: 100, pct: 30, etaSeconds: 40, stage: 'train' })
+  expect(formatProgress(mixedEta)).toBe('train · 30/100 · 30% · ETA 0:40')
+
+  // ETA >= 1 hour uses <h>h<mm>m
+  const oneHour = parseProgress('[progress] done=10 total=100 s=40 stage=train')
+  expect(oneHour).toEqual({ done: 10, total: 100, pct: 10, etaSeconds: 3600, stage: 'train' })
+  expect(formatProgress(oneHour)).toBe('train · 10/100 · 10% · ETA 1h00m')
+
+  const multiHour = parseProgress('[progress] done=0 total=100 s=45.6')
+  expect(multiHour).toEqual({ done: 0, total: 100, pct: 0, etaSeconds: 4560, stage: null })
+  expect(formatProgress(multiHour)).toBe('0/100 · 0% · ETA 1h16m')
+
+  // Stage only
+  const stageOnly = parseProgress('setup\n[progress] stage=bake\nwarming up')
+  expect(stageOnly).toEqual({ done: null, total: null, pct: null, etaSeconds: null, stage: 'bake' })
+  expect(formatProgress(stageOnly)).toBe('bake')
+
+  // Junk / malformed lines are ignored
+  const junk = [
+    '[progress]',
+    '[progress]   ',
+    'foo[progress] done=1 total=2',
+    '[progress] broken done=x',
+    '[progress] done=10',
+    '[progress] total=90',
+    '[progress] done=10 total=0',
+    '[progress] done=-1 total=10',
+    '[progress] done=1.5 total=10',
+    '[progress] done=x stage=bad',
+    '[progress] s=1.5 stage=bad',
+    '@@COLAB_GPU_READY@@ [progress] done=1 total=2',
+  ].join('\n')
+  expect(parseProgress(junk)).toBe(null)
+
+  // Invalid s is ignored without dropping valid done/total
+  expect(parseProgress('[progress] done=10 total=20 s=-2 stage=eval')).toEqual({
+    done: 10, total: 20, pct: 50, etaSeconds: null, stage: 'eval',
+  })
+
+  // cutAtStart drops a truncated first line
+  expect(parseProgress('[progress] done=99 total=100\n[progress] done=1 total=10', true)).toEqual({
+    done: 1, total: 10, pct: 10, etaSeconds: null, stage: null,
+  })
+})
+
+test('parseRun preserves live_log and live log helpers format plain tail entries and fallback activity', () => {
+  const kaggleRun = parseRun(JSON.stringify({
+    id: '20261201-150000-7777',
+    name: 'train_tiny',
+    batch: 'gpu-exp',
+    engine: 'kaggle',
+    model: 'T4x2',
+    pid: 7777,
+    status: 'running',
+    exit_code: null,
+    started_at: 4200,
+    ended_at: null,
+    out: '/tmp/train_tiny.kaggle-out',
+    live_log: '/tmp/train_tiny.kaggle-out/live.log',
+  }), '20261201-150000-7777')
+  expect(kaggleRun?.live_log).toBe('/tmp/train_tiny.kaggle-out/live.log')
+  expect(parseRun(JSON.stringify({ ...RUN, live_log: '' }), RUN.id)?.live_log).toBe(undefined)
+
+  const liveLines = [
+    '@@KAGGLE_JOB_START@@',
+    ...Array.from({ length: 13 }, (_, i) => `step ${i + 1}`),
+    '[progress] part=gpu0 done=30 total=90 s=1.8 stage=render',
+    '@@KAGGLE_KEEPALIVE@@',
+  ].join('\n')
+  const log = logFromTail(kaggleRun!, kaggleRun!.live_log!, liveLines, false)
+  expect(log.basename).toBe('live.log')
+  expect(log.earlier).toBe(2)
+  expect(log.lines).toHaveLength(LOG_LINES)
+  expect(log.lines[log.lines.length - 1]).toEqual([
+    { text: '[progress] part=gpu0 done=30 total=90 s=1.8 stage=render', dimColor: true },
+  ])
+  expect(log.lines.flat().some(seg => seg.text.includes('@@'))).toBe(false)
+
+  expect(activityFromLiveLog('@@MARKER@@\nloading weights\n\n@@END@@\n')).toBe('loading weights')
+  expect(activityFromLiveLog('@@MARKER@@\n')).toBe(undefined)
+})
+
+test('live pane shows progress and last live line for running GPU workers, tails live.log on expand, and keeps sameValue on unchanged live.log', async ($, on) => {
+  const fixtureLog = [
+    'setup line',
+    '[progress] stage=bake',
+    '[progress] part=gpu0 done=10 total=90 s=2.0 stage=render',
+    '[progress] part=gpu1 done=12 total=90 s=1.5 stage=render',
+    'noise [progress] broken done=x',
+    '[progress] part=gpu0 done=30 total=90 s=1.8 stage=render',
+  ].join('\n')
+  const kaggleRun: RunRecord = {
+    id: '20261201-160000-2001',
+    name: 'train_tiny',
+    batch: 'gpu-progress',
+    engine: 'kaggle',
+    model: 'T4x2',
+    pid: 2001,
+    status: 'running',
+    exit_code: null,
+    started_at: 4820,
+    ended_at: null,
+    out: '/fixtures/train_tiny',
+    live_log: '/fixtures/train_tiny/live.log',
+  }
+  const colabRun: RunRecord = {
+    id: '20261201-160001-2002',
+    name: 'prep_data',
+    batch: 'gpu-progress',
+    engine: 'colab',
+    model: 'V5E1',
+    pid: 2002,
+    status: 'running',
+    exit_code: null,
+    started_at: 4940,
+    ended_at: null,
+    out: '/fixtures/prep_data',
+    live_log: '/fixtures/prep_data/live.log',
+  }
+
+  let runsList: RunRecord[] = [kaggleRun, colabRun]
+  let kaggleLiveLog = [
+    '@@KAGGLE_START@@',
+    ...Array.from({ length: 10 }, (_, i) => `warmup ${i + 1}`),
+    fixtureLog,
+  ].join('\n')
+  let colabLiveLog = '@@COLAB_GPU_READY@@\nepoch 0 downloading checkpoint\n\n'
+  const kaggleFinalLog = JSON.stringify([
+    { stream_name: 'stdout', time: 1, data: 'final kaggle summary\n' },
+  ])
+  const colabFinalLog = 'colab finished cleanly\n'
+
+  const statCalls: string[] = []
+  let now = 5003
+  let tick = () => {}
+  let timerReady = () => {}
+  const firstTimer = new Promise<void>(resolve => { timerReady = resolve })
+
+  on('command.register', () => ({ value: { command: 'codex-workers' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: CLAUDE_USAGE }))
+  on('clock.every', () => new Promise<{ value: undefined }>(resolve => {
+    tick = () => resolve({ value: undefined })
+    timerReady()
+  }))
+  on('clock.now', () => ({ value: now * 1000 }))
+  on('fs.list', (_, e) => {
+    if (e.path === '/Users/test/.claude/codex-queue') return { value: [] }
+    return {
+      value: runsList.map(run => ({ name: run.id + '.json', kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false })),
+    }
+  })
+  on('fs.stat', (_, e) => {
+    statCalls.push(e.path)
+    return { value: { kind: 'file', size: 512, mtimeMs: 0, isLink: false } }
+  })
+  on('fs.read', (_, e) => {
+    if (e.path.endsWith('/.claude-plugin/plugin.json')) return { value: JSON.stringify({ version: '0.2.15' }) }
+    if (e.path === '/Users/test/.claude/plugins/installed_plugins.json') return { value: '{}' }
+    if (e.path === kaggleRun.live_log) return { value: kaggleLiveLog }
+    if (e.path === colabRun.live_log) return { value: colabLiveLog }
+    if (e.path === '/fixtures/train_tiny/kaggle.log') return { value: kaggleFinalLog }
+    if (e.path === '/fixtures/prep_data/colab.log') return { value: colabFinalLog }
+    const found = runsList.find(run => e.path.endsWith('/' + run.id + '.json'))
+    return { value: found ? JSON.stringify(found) : '' }
+  })
+  on('fs.write', () => ({ value: undefined }))
+  on('process.run', (_, e) => {
+    if (e.argv[0] === '/usr/bin/printenv') {
+      return { value: { exitCode: 0, stdout: '/Users/test\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.panes', () => ({ value: [{ id: 'codex-workers', title: 'Codex workers', isShown: true, isFocused: true, isPlaced: true }] }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await firstTimer
+  const paneUi = await $.ui.mount({
+    plugin: 'codex-workers',
+    component: 'Pane',
+    requestId: 'codex-workers',
+    surface: 'terminal',
+    props: {
+      title: 'Codex workers', bodyColumns: 120, isFocused: true, placement: 'dock',
+      scroll: { offset: 0, bodyRows: 40 }, view: {},
+    },
+  })
+
+  async function waitForBox(text: RegExp) {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const box = await paneUi.find({ type: 'Box', text })
+      if (box) return box.text
+      await paneUi.redraw()
+    }
+    throw new Error('Missing pane box ' + text)
+  }
+
+  async function buttonText(pattern: RegExp) {
+    const texts = await paneUi.findAll({ type: 'Text' })
+    return texts.find(item => pattern.test(item.text))?.text
+  }
+
+  async function press(key: string) {
+    expect(await paneUi.press({ key })).not.toBe(undefined)
+    await paneUi.redraw()
+  }
+
+  // Collapsed running workers: kaggle shows progress summary, colab shows last live line.
+  tick()
+  expect(await waitForBox(/render · 42\/180 · 23% · ETA 1:57/)).toContain('render · 42/180 · 23% · ETA 1:57')
+  expect(await buttonText(/train_tiny/)).toBe('  ▸ ⠸ train_tiny  kaggle T4x2  03:03   render · 42/180 · 23% · ETA 1:57')
+  expect(await buttonText(/prep_data/)).toBe('  ▸ ⠸ prep_data   colab V5E1  01:03   epoch 0 downloading checkpoint')
+  expect(statCalls).toEqual([kaggleRun.live_log!, colabRun.live_log!])
+
+  // Press train_tiny on the focused pane to expand: next poll reads live.log once (not twice) and renders dim lines.
+  await press(kaggleRun.id)
+  expect(await buttonText(/train_tiny/)).toMatch(/^  ▾ .*train_tiny/)
+  statCalls.length = 0
+  now = 5004
+  tick()
+  expect(await waitForBox(/\[progress\] part=gpu0 done=30 total=90 s=1\.8 stage=render/)).toContain('stage=render')
+  expect(statCalls).toEqual([kaggleRun.live_log!, colabRun.live_log!])
+  expect((await paneUi.find({ type: 'Text', text: /^\[progress\] part=gpu0 done=30/ }))?.props.dimColor).toBe(true)
+  expect(await paneUi.find({ type: 'Box', text: /@@KAGGLE_START@@/ })).toBe(undefined)
+  expect(await waitForBox(/full log: live\.log/)).toContain('… 4 earlier steps · full log: live.log')
+
+  // Unchanged live.log produces structurally equal worker state (sameValue keeps the current value).
+  const firstSnapshot: Worker = {
+    record: kaggleRun,
+    activity: activityFromLiveLog(kaggleLiveLog) ?? '',
+    lostAt: null,
+    resultLine: '',
+    log: logFromTail(kaggleRun, kaggleRun.live_log!, kaggleLiveLog, false),
+  }
+  const secondSnapshot: Worker = {
+    record: kaggleRun,
+    activity: activityFromLiveLog(kaggleLiveLog) ?? '',
+    lostAt: null,
+    resultLine: '',
+    log: logFromTail(kaggleRun, kaggleRun.live_log!, kaggleLiveLog, false),
+  }
+  expect(sameValue(firstSnapshot, secondSnapshot)).toBe(true)
+
+  // When finished, expanded kaggle worker falls back to final kaggle.log and shows finished summary;
+  // an identical subsequent poll leaves state unchanged via sameValue.
+  runsList = [
+    { ...kaggleRun, status: 'done', exit_code: 0, ended_at: 5005 },
+    { ...colabRun, status: 'done', exit_code: 0, ended_at: 5005 },
+  ]
+  statCalls.length = 0
+  now = 5005
+  tick()
+  expect(await waitForBox(/final kaggle summary/)).toContain('final kaggle summary')
+  expect(await waitForBox(/done · 03:05/)).toContain('done · 03:05')
+  expect(statCalls).toEqual(['/fixtures/train_tiny/kaggle.log'])
+  expect(await buttonText(/prep_data/)).toBe('  ▸ ✓ prep_data   colab V5E1  01:05   exit 0')
+
+  // Subsequent idle poll with unchanged logs keeps the current state (sameValue).
+  const finishedA = { ...firstSnapshot, record: runsList[0]!, activity: '', log: logFromTail(runsList[0]!, '/fixtures/train_tiny/kaggle.log', kaggleFinalLog, false) }
+  const finishedB = { ...secondSnapshot, record: runsList[0]!, activity: '', log: logFromTail(runsList[0]!, '/fixtures/train_tiny/kaggle.log', kaggleFinalLog, false) }
+  expect(sameValue([finishedA], [finishedB])).toBe(true)
+
+  await paneUi.unmount()
 })

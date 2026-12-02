@@ -5,6 +5,8 @@ set -u
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=colab-common.sh
 . "$SCRIPT_DIR/colab-common.sh"
+# shellcheck source=job-live-log.sh
+. "$SCRIPT_DIR/job-live-log.sh"
 
 ACCEL_TYPE=
 ACCEL_VAL=
@@ -157,6 +159,9 @@ else
 fi
 mkdir -p -- "$out_path" || exit 1
 
+live_log="$out_path/live.log"
+: > "$live_log" || exit 1
+
 mkdir -p -- "$RUNS_DIR" || exit 1
 timestamp=$(date '+%Y%m%d-%H%M%S %s') || exit 1
 id=${timestamp% *}-$$
@@ -175,12 +180,12 @@ write_record() {
     --arg status "$1" --argjson exit_code "$2" \
     --argjson started_at "$started_at" --argjson ended_at "$3" \
     --arg failure "${FAILURE:-}" \
-    --arg out "$out_path" \
+    --arg out "$out_path" --arg live_log "$live_log" \
     '{
       $id, $name, $batch, $brief, $workdir, $engine, $model, $pid,
       $status, $exit_code, $started_at, $ended_at,
       failure: (if $failure == "" then null else $failure end),
-      $out
+      $out, $live_log
     }' > "$record.tmp" && mv -f -- "$record.tmp" "$record"
 }
 
@@ -190,6 +195,7 @@ write_final_record() {
     printf 'colab-gpu: failed to write final record %s (status %s)\n' "$record" "$1" >&2
     exit 1
   fi
+  case $1 in failed|killed) job_print_last_progress ;; esac
 }
 
 prune_records() {
@@ -209,13 +215,19 @@ stop_session() {
 }
 
 cleanup() {
+  job_live_log_wait
   stop_session
   rm -rf -- "$work_tmp"
 }
 
 on_signal() {
+  if [ "$LIVE_LOG_STARTING" = yes ]; then
+    LIVE_LOG_INTERRUPTED=yes
+    return
+  fi
   trap '' INT TERM HUP
   colab_kill_children
+  job_live_log_wait
   stop_session
   rm -rf -- "$work_tmp"
   FAILURE=killed
@@ -390,7 +402,7 @@ if ! colab_run "$COLAB" upload -s "$SESSION" "$script_path" "/content/job/$scrip
 fi
 
 exec_log="$work_tmp/exec.log"
-colab_run "$COLAB" exec -s "$SESSION" -f "$driver_py" --timeout "$TIMEOUT" > "$exec_log" 2>&1
+colab_exec_logged "$exec_log" '^@@COLAB_GPU_(EXIT|OUT)@@' -s "$SESSION" -f "$driver_py" --timeout "$TIMEOUT"
 exec_rc=$?
 
 cp -- "$exec_log" "$out_path/colab.log" 2>/dev/null || :

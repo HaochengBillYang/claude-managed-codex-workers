@@ -25,6 +25,29 @@ colab_run() {
   [ -n "${COLAB:-}" ] || colab_resolve_bin
   COLAB_CLI_REQUEST_TIMEOUT=300 "$@" &
   COLAB_CHILD_PID=$!
+  colab_wait_child
+}
+
+colab_exec_logged() {
+  local exec_log=$1 marker=$2 rc
+  shift 2
+  : > "$exec_log" || return 1
+
+  LIVE_LOG_STARTING=yes
+  if job_live_log_open "$marker" "$exec_log"; then
+    COLAB_CLI_REQUEST_TIMEOUT=300 "$COLAB" exec "$@" >&8 8>&- 2>&1 &
+    COLAB_CHILD_PID=$!
+  fi
+  job_live_log_started
+  [ -n "$COLAB_CHILD_PID" ] || return 1
+
+  colab_wait_child
+  rc=$?
+  job_live_log_wait
+  return "$rc"
+}
+
+colab_wait_child() {
   wait "$COLAB_CHILD_PID"
   local rc=$?
   COLAB_CHILD_PID=

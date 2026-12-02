@@ -51,6 +51,8 @@ jobs:
         run: bash tests/test_gemini_usage.sh
       - name: Test the handoff brief
         run: bash tests/test_handoff_brief.sh
+      - name: Test the job progress parser
+        run: bash tests/test_job_progress.sh
       - name: Test the Colab LLM batch runner
         run: bash tests/test_colab_llm.sh
       - name: Test the Colab GPU runner
