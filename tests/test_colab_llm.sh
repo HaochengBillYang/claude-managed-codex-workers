@@ -18,6 +18,7 @@ expect() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (got '$2', want '$3')"
 export HOME="$TEMP/home"
 mkdir -p "$TEMP/bin" "$HOME"
 unset CODEX_BATCH COLAB_LLM_MODEL COLAB_BIN
+unset COLAB_ALLOC_TIMEOUT COLAB_IO_LIMIT COLAB_EXEC_GRACE
 export COLAB_LLM_RETRY_WAIT=0
 
 # Failing colab on PATH so tests fail loudly if $COLAB_BIN is ever ignored.
@@ -39,6 +40,7 @@ shift || true
 
 # Record subcommand, args, and request timeout env var.
 printf 'TIMEOUT=%s %s %s\n' "${COLAB_CLI_REQUEST_TIMEOUT:-unset}" "$sub" "$*" >> "$COLAB_LOG"
+printf 'stub %s\n' "$$" >> "$COLAB_LOG.processes"
 
 case $sub in
   new)
@@ -132,8 +134,13 @@ case $sub in
         echo "remote kernel died mid-run" >&2
         exit 1
         ;;
-      sleep_exec)
-        printf '%s\n' '@@COLAB_LLM_OUT@@ unused' 'stream ready'
+      sleep_exec|hang_exec)
+        if [ "$STUB_MODE" = hang_exec ]; then
+          mark '{"id":"p1","response":"first"}'
+        else
+          printf '%s\n' '@@COLAB_LLM_OUT@@ unused'
+        fi
+        printf '%s\n' 'stream ready'
         trap ': > "${EXEC_TERM_MARKER:-/dev/null}"; exit 143' TERM
         : > "${READY_MARKER:-/dev/null}"
         _n=0; while [ $_n -lt 600 ]; do sleep 0.1; _n=$((_n+1)); done  # bounded: ends itself after ~60 s
@@ -178,6 +185,9 @@ setup_case() {
 # shellcheck source=job-live-log-test-common.sh
 . "$REPO/tests/job-live-log-test-common.sh"
 setup_live_log_process_checks
+# shellcheck source=colab-watchdog-test-common.sh
+. "$REPO/tests/colab-watchdog-test-common.sh"
+setup_colab_process_checks
 
 live_relay_pids() {
   live_log_processes "$1/out.jsonl.live.log.test-pids" "$1/out.jsonl.live.log"
@@ -196,9 +206,11 @@ COLAB_BIN="$STUB_COLAB" CODEX_RUNS_DIR="$d/runs" COLAB_LOG="$d/colab.log" \
   "$RUN" "$d/in.jsonl" "$d/out.jsonl" >/dev/null 2>"$d/err"
 rc=$?
 expect 'happy path exits 0' "$rc" 0
-expect 'live log has all three output lines and no answer markers' \
-  "$(cat "$d/out.jsonl.live.log")" "$(printf 'noise before\nnoise before\nnoise before')"
+expect 'live log starts with phases followed by output without answer markers' \
+  "$(cat "$d/out.jsonl.live.log")" \
+  "$(printf 'colab: allocating T4 (session %s)\ncolab: preparing the VM\ncolab: running\nnoise before\nnoise before\nnoise before' "$(cat "$d/vm/session")")"
 expect 'normal exit leaves no live-log processes' "$(live_relay_pids "$d")" ''
+expect_colab_processes_gone "$d"
 expect 'happy path writes 3 lines to out.jsonl' "$(wc -l < "$d/out.jsonl" | tr -d ' ')" 3
 expect 'happy path preserves order and fields' \
   "$(jq -c '[.id, .response, .eval_tokens, .seconds]' "$d/out.jsonl" | tr '\n' '|')" \
@@ -208,6 +220,7 @@ expect 'happy path record status/failure/exit_code' \
   "$(jq -r '"\(.status) \(.failure) \(.exit_code)"' "$rec")" 'done null 0'
 expect 'happy path record engine/model/batch/counts' \
   "$(jq -r '"\(.engine) \(.model) \(.batch) \(.prompts) \(.answered)"' "$rec")" 'colab qwen3:14b adhoc 3 3'
+expect 'happy path record includes the allocated accelerator' "$(jq -r '.accelerator' "$rec")" T4
 expect 'happy path record brief and workdir' \
   "$(jq -r '"\(.brief) \(.workdir)"' "$rec")" "$d/in.jsonl $d"
 if grep -q 'TIMEOUT=300 ' "$d/colab.log" && ! grep -q 'TIMEOUT=unset' "$d/colab.log"; then
@@ -335,6 +348,7 @@ COLAB_BIN="$STUB_COLAB" CODEX_RUNS_DIR="$d/runs" COLAB_LOG="$d/colab.log" \
 rc=$?
 if [ "$rc" -ne 0 ]; then ok "exec failure exits nonzero (rc=$rc)"; else bad 'exec failure exits nonzero (got 0)'; fi
 expect 'failure leaves no live-log processes' "$(live_relay_pids "$d")" ''
+expect_colab_processes_gone "$d"
 expect 'failure ends stderr with last progress' \
   "$(tail -n 1 "$d/err")" 'last progress: answer · 1/3 · 33% · ETA 0:04'
 expect 'exec failure record status/failure' \
@@ -373,11 +387,13 @@ expect 'runner reaches exec before SIGTERM' "$ready" yes
 expect 'running record contains the absolute live log path' \
   "$(jq -r '"\(.status) \(.live_log)"' "$d/runs"/*.json)" "running $d/out.jsonl.live.log"
 expect_live_log_running "$d/out.jsonl.live.log.test-pids" "$d/out.jsonl.live.log"
-expect 'running live log omits the answer marker' "$(cat "$d/out.jsonl.live.log")" 'stream ready'
+expect 'running live log includes phases and omits the answer marker' "$(cat "$d/out.jsonl.live.log")" \
+  "$(printf 'colab: allocating T4 (session colab-llm-%s)\ncolab: preparing the VM\ncolab: running\nstream ready' "$runner_pid")"
 kill -TERM "$runner_pid"
 wait "$runner_pid"
 rc=$?
 expect 'SIGTERM leaves no live-log processes' "$(live_relay_pids "$d")" ''
+expect_colab_processes_gone "$d"
 if [ "$rc" -ne 0 ]; then ok "SIGTERM exits nonzero (rc=$rc)"; else bad 'SIGTERM exits nonzero (got 0)'; fi
 expect 'exec child received SIGTERM' "$( [ -e "$d/exec.term" ] && echo yes || echo no )" yes
 created_sess=$(sed -n 's/.* new -s \([^ ]*\).*/\1/p' "$d/colab.log" | head -n 1)
@@ -473,6 +489,25 @@ if [ "$elapsed" -ge 6 ] && [ "$elapsed" -lt 25 ]; then
 else
   bad "hanging new timing unexpected (elapsed=${elapsed}s, expected 6..24s)"
 fi
+expect_colab_processes_gone "$d"
+
+echo '== 12. Hanging job exec exits 124, preserves its log and stops its own session'
+d=$(setup_case hang-exec)
+printf '{"id":"p1","prompt":"hi"}\n{"id":"p2","prompt":"next"}\n' > "$d/in.jsonl"
+t0=$(date +%s)
+COLAB_BIN="$STUB_COLAB" CODEX_RUNS_DIR="$d/runs" COLAB_LOG="$d/colab.log" \
+  NEW_COUNTER="$d/new.count" STUB_VM="$d/vm" STUB_MODE=hang_exec \
+  EXEC_TERM_MARKER="$d/exec.term" COLAB_EXEC_GRACE=1 \
+  "$RUN" --timeout 1 "$d/in.jsonl" "$d/out.jsonl" >/dev/null 2>"$d/err"
+rc=$?
+elapsed=$(($(date +%s) - t0))
+expect_colab_stall "$d" colab-llm "$rc" "$elapsed" 7 job 'no output for 2s' "$d/out.jsonl.live.log"
+expect 'stalled job leaves no live-log processes' "$(live_relay_pids "$d")" ''
+expect 'stalled job preserves the remote output log' "$(cat "$d/out.jsonl.log")" "$(printf 'noise before\nstream ready')"
+expect 'stalled job saves the first answer and marks the second as missing' \
+  "$(jq -c '[.id, (.response // (.error | startswith("no answer")))]' "$d/out.jsonl" | tr '\n' '|')" \
+  '["p1","first"]|["p2",true]|'
+expect 'stalled exec child received SIGTERM' "$( [ -e "$d/exec.term" ] && echo yes || echo no )" yes
 
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

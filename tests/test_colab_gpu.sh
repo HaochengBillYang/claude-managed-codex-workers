@@ -17,7 +17,7 @@ expect() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (got '$2', want '$3')"
 
 export HOME="$TEMP/home"
 mkdir -p "$TEMP/bin" "$HOME"
-unset CODEX_BATCH COLAB_BIN COLAB_ALLOC_TIMEOUT
+unset CODEX_BATCH COLAB_BIN COLAB_ALLOC_TIMEOUT COLAB_PREP_SILENCE COLAB_IO_LIMIT COLAB_EXEC_GRACE
 export COLAB_RETRY_WAIT=0
 
 # Failing colab on PATH so tests fail loudly if $COLAB_BIN is ever ignored.
@@ -38,6 +38,16 @@ sub=${1:-}
 shift || true
 
 printf 'TIMEOUT=%s %s %s\n' "${COLAB_CLI_REQUEST_TIMEOUT:-unset}" "$sub" "$*" >> "$COLAB_LOG"
+printf 'stub %s\n' "$$" >> "$COLAB_LOG.processes"
+
+hang() {
+  trap 'exit 143' TERM
+  local i
+  for ((i=0; i<300; i++)); do
+    if [ -n "${1:-}" ]; then printf '%s\n' "$1"; fi
+    sleep 0.2
+  done
+}
 
 case $sub in
   new)
@@ -52,8 +62,7 @@ case $sub in
     n=$(( $(cat "$NEW_COUNTER" 2>/dev/null || echo 0) + 1 ))
     echo "$n" > "$NEW_COUNTER"
     if [ "${NEW_HANG:-no}" = yes ]; then
-      trap 'exit 143' TERM
-      _n=0; while [ $_n -lt 300 ]; do sleep 0.2; _n=$((_n+1)); done  # bounded: ends itself after ~60 s
+      hang
     fi
     if [ "$n" -le "${NEW_FAIL_COUNT:-0}" ]; then
       echo "Error: Allocation refused" >&2
@@ -71,6 +80,9 @@ case $sub in
     done
     local_path=$1
     remote_path=$2
+    if [ "${STUB_MODE:-run}" = hang_upload ]; then
+      hang 'upload still transferring'
+    fi
     case $remote_path in
       /content/job/*) ;;
       *) echo "stub-colab: upload requires /content/job/... path, got $remote_path" >&2; exit 1 ;;
@@ -101,13 +113,16 @@ case $sub in
     if [ -n "${STUB_EXEC_TIMEOUT:-}" ]; then
       printf '%s\n' "$exec_timeout" > "$STUB_EXEC_TIMEOUT"
     fi
-    # The runner's prep step (creates the job dirs) always really runs, whatever STUB_MODE is.
     if grep -q 'COLAB_GPU_READY' "$remote_file"; then
+      if [ "${STUB_MODE:-run}" = hang_prep ]; then
+        echo 'RuntimeError: Connection was lost.' >&2
+        hang
+      fi
       JOB_ROOT="$STUB_VM/job" python3 "$remote_file"
       exit $?
     fi
     case ${STUB_MODE:-run} in
-      run)
+      run|hang_download)
         JOB_ROOT="$STUB_VM/job" python3 "$remote_file"
         exit $?
         ;;
@@ -123,6 +138,21 @@ case $sub in
         : > "${READY_MARKER:-/dev/null}"
         _n=0; while [ $_n -lt 600 ]; do sleep 0.1; _n=$((_n+1)); done  # bounded: ends itself after ~60 s
         ;;
+      hang_exec)
+        # Keep emitting only filtered markers for longer than the silence limit.
+        # Reuse the stub PID so SIGKILL can be tested without orphaning a child.
+        exec python3 -c '
+import signal
+import time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print("stream ready", flush=True)
+for _ in range(8):
+    print("@@COLAB_GPU_EXIT@@ 0", flush=True)
+    time.sleep(0.4)
+print("@@COLAB_GPU_OUT@@ 123", flush=True)
+time.sleep(50)
+'
+        ;;
       *)
         echo "unknown STUB_MODE: ${STUB_MODE:-}" >&2
         exit 1
@@ -130,6 +160,9 @@ case $sub in
     esac
     ;;
   download)
+    if [ "${STUB_MODE:-run}" = hang_download ]; then
+      hang
+    fi
     if [ "${STUB_FAIL_DOWNLOAD:-no}" = yes ]; then
       echo "stub-colab: simulated download failure" >&2
       exit 1
@@ -175,6 +208,9 @@ setup_case() {
 # shellcheck source=job-live-log-test-common.sh
 . "$REPO/tests/job-live-log-test-common.sh"
 setup_live_log_process_checks
+# shellcheck source=colab-watchdog-test-common.sh
+. "$REPO/tests/colab-watchdog-test-common.sh"
+setup_colab_process_checks
 
 live_relay_pids() {
   live_log_processes "$1/out/live.log.test-pids" "$1/out/live.log"
@@ -215,9 +251,18 @@ COLAB_BIN="$STUB_COLAB" CODEX_RUNS_DIR="$d/runs" COLAB_LOG="$d/colab.log" \
   "$d/src/job.py" --epochs 5 "hi world" >/dev/null 2>"$d/err"
 rc=$?
 expect 'happy path exits 0' "$rc" 0
-expect 'live log matches remote output with both marker lines removed' \
-  "$(cat "$d/out/live.log")" "$(grep -v '^@@COLAB_GPU_' "$d/out/colab.log")"
+expect 'live log starts with allocation and prep phases for this session' \
+  "$(head -n 2 "$d/out/live.log")" \
+  "$(printf 'colab: allocating T4 (session %s)\ncolab: preparing the VM' "$(cat "$d/vm/session")")"
+if sed -n '3p' "$d/out/live.log" | grep -Eq '^colab: uploading inputs \([0-9]+ B\)$'; then
+  ok 'live log shows the small input archive size before the running phase'
+else
+  bad 'live log has no input archive size'
+fi
+expect 'running phase precedes remote output with both markers removed' \
+  "$(tail -n +4 "$d/out/live.log")" "$(printf 'colab: running\n'; grep -v '^@@COLAB_GPU_' "$d/out/colab.log")"
 expect 'normal exit leaves no live-log processes' "$(live_relay_pids "$d")" ''
+expect_colab_processes_gone "$d"
 expect 'output summary.txt contains inputs and args' \
   "$(cat "$d/out/summary.txt" 2>/dev/null)" 'alpha=file-content;beta=dir-content;args=--epochs,5,hi world'
 expect 'nested output file appears in --out' "$(cat "$d/out/nested/artifact.txt" 2>/dev/null)" 'ok'
@@ -252,7 +297,8 @@ fi
 
 echo '== 1b. --pip installs packages in driver before running script'
 d=$(setup_case pip)
-mkdir -p "$d/fakepip/pip"
+mkdir -p "$d/fakepip/pip" "$d/out"
+printf 'previous live log line\n' > "$d/out/live.log"
 : > "$d/fakepip/pip/__init__.py"
 cat > "$d/fakepip/pip/__main__.py" <<'PY'
 import os, sys
@@ -267,6 +313,7 @@ PYTHONPATH="$d/fakepip" FAKE_PIP_LOG="$d/pip.args" \
   "$RUN" --pip "torch numpy" --out "$d/out" "$d/src/job.py" >/dev/null 2>"$d/err"
 expect '--pip run exits 0' "$?" 0
 expect '--pip invokes pip install -q torch numpy' "$(cat "$d/pip.args" 2>/dev/null)" 'install -q torch numpy'
+expect 'phase lines append to the existing live log' "$(head -n 1 "$d/out/live.log")" 'previous live log line'
 
 echo '== 2. Script exits 3 -> runner exits 3, record failed/error, exit_code 3, outputs still downloaded'
 d=$(setup_case exit3)
@@ -300,6 +347,7 @@ COLAB_BIN="$STUB_COLAB" CODEX_RUNS_DIR="$d/runs" COLAB_LOG="$d/colab.log" \
 rc=$?
 expect 'missing marker exits 1' "$rc" 1
 expect 'failure leaves no live-log processes' "$(live_relay_pids "$d")" ''
+expect_colab_processes_gone "$d"
 expect 'failure ends stderr with last progress' \
   "$(tail -n 1 "$d/err")" 'last progress: render · 1/4 · 25% · ETA 0:06'
 rec=$(ls "$d/runs"/*.json | head -n 1)
@@ -352,6 +400,7 @@ if [ "$elapsed" -ge 6 ] && [ "$elapsed" -lt 25 ]; then
 else
   bad "hanging new timing unexpected (elapsed=${elapsed}s, expected 6..24s)"
 fi
+expect_colab_processes_gone "$d"
 
 echo '== 6. SIGTERM during exec -> stop called, record killed, exit 130'
 d=$(setup_case sigterm)
@@ -373,11 +422,13 @@ expect 'runner reaches exec before SIGTERM' "$ready" yes
 expect 'running record contains the absolute live log path' \
   "$(jq -r '"\(.status) \(.live_log)"' "$d/runs"/*.json)" "running $d/out/live.log"
 expect_live_log_running "$d/out/live.log.test-pids" "$d/out/live.log"
-expect 'running live log omits the exit marker' "$(cat "$d/out/live.log")" 'stream ready'
+expect 'running live log has phases, no upload phase or exit marker' "$(cat "$d/out/live.log")" \
+  "$(printf 'colab: allocating T4 (session colab-gpu-%s)\ncolab: preparing the VM\ncolab: running\nstream ready' "$runner_pid")"
 kill -TERM "$runner_pid"
 wait "$runner_pid"
 rc=$?
 expect 'SIGTERM leaves no live-log processes' "$(live_relay_pids "$d")" ''
+expect_colab_processes_gone "$d"
 expect 'SIGTERM exits 130' "$rc" 130
 expect 'exec child received SIGTERM' "$( [ -e "$d/exec.term" ] && echo yes || echo no )" yes
 created_sess=$(sed -n 's/.* new -s \([^ ]*\).*/\1/p' "$d/colab.log" | head -n 1)
@@ -450,7 +501,61 @@ else
   bad 'missing script makes zero colab calls'
 fi
 
-echo '== 5. stop --all and foreign session names never appear in any stub log'
+echo '== 8. Hung prep, job and transfers terminate and finalize the run'
+for name in prep job kill-job upload download; do
+  d=$(setup_case "hang-$name")
+  printf 'print("ran ok")\n' > "$d/src/job.py"
+  args=()
+  step=$name
+  mode="hang_$step"
+  reason='no output for 2s'
+  max_seconds=7
+  case $step in
+    job)
+      mode=sleep_exec
+      ;;
+    kill-job)
+      mode=hang_exec
+      step=job
+      max_seconds=16
+      ;;
+    upload|download)
+      reason='exceeded 2s wall-clock limit'
+      if [ "$step" = upload ]; then
+        args=(--in "$d/src/job.py")
+        step='input upload'
+      fi
+      ;;
+  esac
+  t0=$(date +%s)
+  COLAB_BIN="$STUB_COLAB" CODEX_RUNS_DIR="$d/runs" COLAB_LOG="$d/colab.log" \
+    NEW_COUNTER="$d/new.count" STUB_VM="$d/vm" STUB_MODE="$mode" \
+    COLAB_PREP_SILENCE=2 COLAB_EXEC_GRACE=1 COLAB_IO_LIMIT=2 \
+    "$RUN" --timeout 1 --out "$d/out" ${args[@]+"${args[@]}"} "$d/src/job.py" >/dev/null 2>"$d/err"
+  rc=$?
+  elapsed=$(($(date +%s) - t0))
+  expect_colab_stall "$d" colab-gpu "$rc" "$elapsed" "$max_seconds" "$step" "$reason" "$d/out/live.log"
+  case $step in
+    prep)
+      expect 'prep log shows the current phase before the stall' \
+        "$(sed -n '2p' "$d/out/live.log")" 'colab: preparing the VM'
+      if grep -Fq 'after: RuntimeError: Connection was lost.' "$d/err"; then
+        ok 'prep stall reports the connection error'
+      else
+        bad 'prep stall lost the connection error'
+      fi
+      ;;
+    job)
+      expect 'job stall leaves no live-log processes' "$(live_relay_pids "$d")" ''
+      if [ "$name" = kill-job ]; then
+        expect 'filtered markers reset the silence timer and stay out of the live log' \
+          "$(tail -n 1 "$d/out/colab.log") / $(sed -n '4p' "$d/out/live.log")" '@@COLAB_GPU_OUT@@ 123 / stream ready'
+      fi
+      ;;
+  esac
+done
+
+echo '== 9. stop --all and foreign session names never appear in any stub log'
 stop_violation=no
 for log in "$TEMP"/case-*/colab.log; do
   [ -e "$log" ] || continue
