@@ -2089,6 +2089,6 @@ for (const bashOverride of [false, true]) test(
     expect(calls).toContainEqual([GIT_BASH, home + '/.claude/skills/codex/scripts/codex-usage.sh'])
     // The recorded pid is an MSYS pid, so liveness asks Git Bash.
     expect(calls).toContainEqual([GIT_BASH, '-c', 'kill -0 4242'])
-    // Gemini is backlog on Windows: gemini-usage.sh is never polled.
-    expect(calls.some(c => (c[1] ?? '').endsWith('/gemini-usage.sh'))).toBe(false)
+    // Gemini runs on Windows too: gemini-usage.sh is polled through Git Bash, from USERPROFILE.
+    expect(calls).toContainEqual([GIT_BASH, home + '/.claude/skills/codex/scripts/gemini-usage.sh'])
   })

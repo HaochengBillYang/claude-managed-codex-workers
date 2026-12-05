@@ -1658,8 +1658,8 @@ export const register: Register = on => {
     if (home) {
       RUNS_DIR = home + '/.claude/codex-runs'
       USAGE_SCRIPT = home + '/.claude/skills/codex/scripts/codex-usage.sh'
-      // Gemini is not set up on Windows yet (backlog, docs/windows-port.md).
-      GEMINI_USAGE_SCRIPT = windows ? '' : home + '/.claude/skills/codex/scripts/gemini-usage.sh'
+      // Gemini runs on Windows too (agy.exe under %LOCALAPPDATA%gyin; gemini-usage.sh finds it).
+      GEMINI_USAGE_SCRIPT = home + '/.claude/skills/codex/scripts/gemini-usage.sh'
       COMPUTE_USAGE_SCRIPT = home + '/.claude/skills/codex/scripts/compute-usage.sh'
       usageFile = usageFileState(home + '/.claude/claude-usage.json')
     }

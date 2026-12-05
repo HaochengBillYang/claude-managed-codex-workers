@@ -62,6 +62,7 @@ The owner's Google AI Pro (a free year, trial-tier entitlement: Gemini 4 Hydroge
   - Keep the Mac on the adapter: sleep on battery stalls every worker.
 - **`--engine auto`:** an auto entry goes to whichever allowed engine has more 5h headroom (a tie goes to Codex). The owner decided this on 2026-12-01, and it has been on by default since Gemini passed all its gates the same day: unit tests, rate limiter, 10/10 live runs, the queue demo and e2e. `GEMINI_AUTO=0` keeps auto Codex-only.
 - **Data scope:** the owner allows Gemini everything Claude sees.
+- **Windows (set up 2026-12-05):** `agy.exe` 1.5.25 at `%LOCALAPPDATA%gyingy.exe` (not on PATH; the scripts find it there, or set `AGY_BIN`). Signed in with the user's account. Usage comes from `agy usage --json` (the scripts fall back to `/usage` on older builds). This tier has **only a weekly window, no 5h window**, so the scripts report `5-hour window: none on this tier`. Briefs over 20k chars are passed by file path because of the Windows command-line limit. Smoke-tested: read-only run in ~80 s; 28 KB brief OK.
 
 ### Colab lane (text-only, experimental)
 A third, text-only worker lane (`scripts/colab-llm.sh [--model TAG] [--think] [--timeout SECONDS] <in.jsonl> <out.jsonl>`) runs an open-weight Ollama model (default `qwen3:14b`) on a free Google Colab T4. No tools, no file edits — just JSONL prompts in (`{"id","prompt","system"?}`) and text answers out (`{"id","response","eval_tokens","seconds"}` or `{"id","error"}`).

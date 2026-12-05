@@ -4,15 +4,23 @@
 set -u
 
 LOCAL_AGY="$HOME/.local/bin/agy"
+WIN_AGY="${LOCALAPPDATA:-$HOME/AppData/Local}/agy/bin/agy.exe"   # Windows installer location (not on PATH by default)
 if [ -n "${AGY_BIN:-}" ]; then AGY=$AGY_BIN
 elif [ -x "$LOCAL_AGY" ]; then AGY=$LOCAL_AGY
-else AGY=$(command -v agy || echo agy)
+elif command -v agy >/dev/null 2>&1; then AGY=$(command -v agy)
+elif [ -x "$WIN_AGY" ]; then AGY=$WIN_AGY
+else AGY=agy
 fi
 JQ=$(command -v jq) || JQ=/usr/bin/jq
 NOW=$(date +%s)
 
-out=$("$AGY" --print "/usage" --output-format json 2>&1)
+# Newer agy (Windows 1.5.x) has a `usage` subcommand; older builds took the /usage slash command.
+out=$("$AGY" usage --json 2>&1)
 rc=$?
+if [ "$rc" -ne 0 ] || ! "$JQ" -e '.command.data.groups' <<<"$out" >/dev/null 2>&1; then
+  out=$("$AGY" --print "/usage" --output-format json 2>&1)
+  rc=$?
+fi
 if [ "$rc" -ne 0 ]; then
   if printf '%s\n' "$out" | grep -qi 'sign in'; then
     echo "Gemini usage unavailable (not signed in)."
@@ -39,7 +47,10 @@ unreadable() {
 "$JQ" -e '.status == "SUCCESS"' <<<"$out" >/dev/null 2>&1 || unreadable
 b5h=$("$JQ" -c '[.command.data.groups[]?.buckets[]? | select(.window == "5h")][0] // empty' <<<"$out" 2>/dev/null)
 bwk=$("$JQ" -c '[.command.data.groups[]?.buckets[]? | select(.window == "weekly")][0] // empty' <<<"$out" 2>/dev/null)
-"$JQ" -e '(.remaining_fraction|type=="number") and (.reset_time|type=="string")' <<<"${b5h:-null}" >/dev/null 2>&1 || unreadable
+# Some tiers (seen on Windows, 2026-12-05) have only a weekly bucket: then there is no 5h limit.
+if [ -n "$b5h" ]; then
+  "$JQ" -e '(.remaining_fraction|type=="number") and (.reset_time|type=="string")' <<<"$b5h" >/dev/null 2>&1 || unreadable
+fi
 "$JQ" -e '(.remaining_fraction|type=="number") and (.reset_time|type=="string")' <<<"${bwk:-null}" >/dev/null 2>&1 || unreadable
 
 iso_to_epoch() {
@@ -71,11 +82,11 @@ win() { # bucket_json window_minutes -> sets U (used %), R (reset epoch), E (ela
   [ "$E" -lt 0 ] && E=0
 }
 
-win "$b5h" 300;   PU=$U; PR=$R
+if [ -n "$b5h" ]; then win "$b5h" 300; PU=$U; PR=$R; else PU=0; PR=$NOW; fi
 win "$bwk" 10080; WU=$U; WR=$R; WE=$E
 
 echo "Gemini usage (live)"
-echo "  5-hour window: ${PU}% used, resets $(fmt "$PR")"
+if [ -n "$b5h" ]; then echo "  5-hour window: ${PU}% used, resets $(fmt "$PR")"; else echo "  5-hour window: none on this tier"; fi
 echo "  Weekly window: ${WU}% used (${WE}% of week elapsed), resets $(fmt "$WR")"
 
 ahead=$(( WU - WE ))

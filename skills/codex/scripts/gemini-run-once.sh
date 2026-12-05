@@ -3,9 +3,12 @@
 set -u
 
 LOCAL_AGY="$HOME/.local/bin/agy"
+WIN_AGY="${LOCALAPPDATA:-$HOME/AppData/Local}/agy/bin/agy.exe"   # Windows installer location (not on PATH by default)
 if [ -n "${AGY_BIN:-}" ]; then AGY=$AGY_BIN
 elif [ -x "$LOCAL_AGY" ]; then AGY=$LOCAL_AGY
-else AGY=$(command -v agy || echo agy)
+elif command -v agy >/dev/null 2>&1; then AGY=$(command -v agy)
+elif [ -x "$WIN_AGY" ]; then AGY=$WIN_AGY
+else AGY=agy
 fi
 JQ=$(command -v jq) || JQ=/usr/bin/jq
 RUNS_DIR=${CODEX_RUNS_DIR:-"$HOME/.claude/codex-runs"}
@@ -29,6 +32,11 @@ name=${BRIEF##*/}
 name=${name%.md}
 
 prompt=$(cat -- "$BRIEF") || exit 1
+# Windows caps a command line at ~32k chars: pass a long brief by file path instead of inline.
+if [ ${#prompt} -gt 20000 ]; then
+  bp=$brief_path; command -v cygpath >/dev/null 2>&1 && bp=$(cygpath -m -- "$brief_path")
+  prompt="Read the file $bp in full and follow it exactly as your task brief."
+fi
 mkdir -p -- "$RUNS_DIR" || exit 1
 # Derive the ID and epoch timestamp from the same clock reading.
 timestamp=$(date '+%Y%m%d-%H%M%S %s') || exit 1
