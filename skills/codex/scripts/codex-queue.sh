@@ -9,13 +9,9 @@ queue_dir=${CODEX_QUEUE_DIR:-"$HOME/.claude/codex-queue"}
 runs_dir=${CODEX_RUNS_DIR:-"$HOME/.claude/codex-runs"}
 usage_cmd=${CODEX_USAGE_CMD:-"$script_dir/codex-usage.sh"}
 run_cmd=${CODEX_RUN_CMD:-"$script_dir/codex-run.sh"}
+# Windows runs the Gemini lane too (agy.exe, since 2026-12-05). If agy is missing or signed out,
+# gemini-usage.sh reports STATUS=UNKNOWN and nothing is routed to Gemini.
 gemini_usage_cmd=${GEMINI_USAGE_CMD:-"$script_dir/gemini-usage.sh"}
-# Windows: the Gemini lane is not ported (backlog, docs/windows-port.md). Unless GEMINI_USAGE_CMD is
-# set explicitly, report it UNKNOWN so handoff/drain never route work to it.
-gemini_lane_off() { echo 'Gemini lane not set up on Windows (backlog)'; echo 'STATUS=UNKNOWN'; }
-case "$(uname -s 2>/dev/null)" in
-  MINGW*|MSYS*|CYGWIN*) [[ -n ${GEMINI_USAGE_CMD:-} ]] || gemini_usage_cmd=gemini_lane_off ;;
-esac
 gemini_run_cmd=${GEMINI_RUN_CMD:-"$script_dir/gemini-run.sh"}
 handoff_brief_cmd=${HANDOFF_BRIEF_CMD:-"$script_dir/handoff-brief.sh"}
 
@@ -224,6 +220,7 @@ occupied_slots() {
 usage_status() { # prints "<STATUS> <5h used %>" (100 when unknown) from one usage call
   local out status=UNKNOWN pct=
   if out=$("$1"); then
+    out=${out//$'\r'/}
     case ${out##*$'\n'} in
       STATUS=OK|STATUS=OK\ *) status=OK ;;
       STATUS=THROTTLE|STATUS=THROTTLE\ *) status=THROTTLE ;;
@@ -231,6 +228,12 @@ usage_status() { # prints "<STATUS> <5h used %>" (100 when unknown) from one usa
       STATUS=BLOCKED|STATUS=BLOCKED\ *) status=BLOCKED ;;
     esac
     pct=$(printf '%s\n' "$out" | sed -n 's/^ *5-hour window: \([0-9][0-9]*\)% used.*/\1/p' | head -1)
+    # A tier with no 5h window ("5-hour window: none", e.g. Google AI Pro on Windows) is limited only
+    # by its weekly window, so the weekly use stands in for the 5h figure. Without this the engine
+    # counts as 100% used and `auto` never picks it while the other engine is allowed.
+    if [[ -z $pct ]] && grep -q '^ *5-hour window: none' <<< "$out"; then
+      pct=$(printf '%s\n' "$out" | sed -n 's/^ *Weekly window: \([0-9][0-9]*\)% used.*/\1/p' | head -1)
+    fi
   fi
   printf '%s %s\n' "$status" "${pct:-100}"
 }

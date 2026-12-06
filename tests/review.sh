@@ -69,12 +69,12 @@ version_monotonic() {
   ' "$head_version" "$main_version"
 }
 
-# Windows (Git Bash): the Gemini, Colab and Kaggle lanes are not ported yet (backlog, see
+# Windows (Git Bash): the Colab and Kaggle lanes are not ported yet (backlog, see
 # docs/windows-port.md), so their suites are skipped there. macOS and Linux run everything.
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) WINDOWS=yes ;; *) WINDOWS=no ;; esac
 backlog_check() {
   if [ "$WINDOWS" = yes ]; then
-    echo "  SKIP $1 (Windows backlog: Google/Kaggle lanes not ported)"
+    echo "  SKIP $1 (Windows backlog: Colab/Kaggle lanes not ported)"
   else
     check "$@"
   fi
@@ -89,8 +89,8 @@ check "usage check tests" bash tests/test_codex_usage.sh
 check "banked-resets refresh tests" bash tests/test_resets_refresh.sh
 check "installer tests" bash tests/test_install.sh
 check "Claude budget tests" bash tests/test_claude_budget.sh
-backlog_check "Gemini run wrapper tests" bash tests/test_gemini_run.sh
-backlog_check "Gemini usage tests" bash tests/test_gemini_usage.sh
+check "Gemini run wrapper tests" bash tests/test_gemini_run.sh
+check "Gemini usage tests" bash tests/test_gemini_usage.sh
 check "handoff brief tests" bash tests/test_handoff_brief.sh
 check "job progress parser tests" bash tests/test_job_progress.sh
 backlog_check "Colab LLM batch runner tests" bash tests/test_colab_llm.sh

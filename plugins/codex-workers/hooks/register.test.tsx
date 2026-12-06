@@ -27,6 +27,7 @@ import {
   extractClaudeUsage,
   formatClaudeReset,
   formatElapsed,
+  formatTokens,
   groupWorkers,
   layoutBand,
   parseCompute,
@@ -417,6 +418,29 @@ test('high-effort records show their model compactly; records without a model st
   expect(gemRow).toMatch(/impl\s+low · hyd-low · ws\s+01:00\s+tool read_file/)
   expect(parseRun(JSON.stringify({ ...RUN, effort: 'max' }), RUN.id)).toBe(undefined)
   expect(parseRun(JSON.stringify({ ...RUN, model: 42 }), RUN.id)).toEqual(RUN)
+})
+
+test('Gemini xhigh runs parse and finished rows show the tokens the run used', () => {
+  const xhigh = parseRun(JSON.stringify({ ...RUN, engine: 'gemini', effort: 'xhigh', model: 'gemini-4-hydrogen-xhigh' }), RUN.id)
+  expect(xhigh?.effort).toBe('xhigh')
+  const usage = { input_tokens: 13362, output_tokens: 261, thinking_tokens: 198, cache_read_tokens: 8992, total_tokens: 13623 }
+  const done = parseRun(JSON.stringify({
+    ...RUN, engine: 'gemini', model: 'gemini-4-hydrogen-low', status: 'done', exit_code: 0, ended_at: RUN.started_at + 80, tokens: usage,
+  }), RUN.id)
+  expect(done?.tokens).toBe(13623)
+  const row = workerRow({ record: done!, activity: '', lostAt: null, resultLine: 'DONE' }, 4300, 120, 8)
+  expect(row).toMatch(/impl\s+low · hyd-low · ws\s+01:20 · 13\.6k tok\s+DONE/)
+  // Missing, null, malformed or negative usage leaves tokens out (older records, runs with no usage yet).
+  for (const tokens of [undefined, null, {}, { total_tokens: '5' }, { total_tokens: -1 }, 42]) {
+    expect(parseRun(JSON.stringify({ ...RUN, tokens }), RUN.id)).toEqual(RUN)
+  }
+  expect(formatTokens(950)).toBe('950 tok')
+  expect(formatTokens(13623)).toBe('13.6k tok')
+  expect(formatTokens(20000)).toBe('20k tok')
+  expect(formatTokens(999_960)).toBe('1M tok')
+  expect(formatTokens(1_250_000)).toBe('1.3M tok')
+  const rows = expandedLogRows({ record: done!, activity: '', lostAt: null, resultLine: 'DONE' }, 4300, 120)
+  expect(rows.map(r => r.map(s => s.text).join('')).join('\n')).toMatch(/done · 01:20 · 13\.6k tok · DONE/)
 })
 
 test('the Claude usage file plan needs both windows, skips unchanged values and refreshes on a heartbeat', () => {

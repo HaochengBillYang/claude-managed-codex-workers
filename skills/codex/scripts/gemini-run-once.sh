@@ -8,6 +8,8 @@ if [ -n "${AGY_BIN:-}" ]; then AGY=$AGY_BIN
 elif [ -x "$LOCAL_AGY" ]; then AGY=$LOCAL_AGY
 elif command -v agy >/dev/null 2>&1; then AGY=$(command -v agy)
 elif [ -x "$WIN_AGY" ]; then AGY=$WIN_AGY
+elif WINGET_AGY=$(ls "${LOCALAPPDATA:-$HOME/AppData/Local}"/Microsoft/WinGet/Packages/Google.AntigravityCLI_*/agy.exe 2>/dev/null | head -1) && [ -n "$WINGET_AGY" ]; then
+  AGY=$WINGET_AGY   # winget install Google.AntigravityCLI (its Links alias is invisible to Git Bash)
 else AGY=agy
 fi
 JQ=$(command -v jq) || JQ=/usr/bin/jq
@@ -44,8 +46,25 @@ id=${timestamp% *}-${GEMINI_RUN_ID_PID:-$$}   # the gemini-run.sh wrapper passes
 started_at=${timestamp##* }
 record=$RUNS_DIR/$id.json
 
+# Tokens this run used, from agy's own counts: the result event's usage, or, for a run that never
+# finished (killed, stalled), the sum of its completed steps' usage. null until any step reports.
+# Account-level usage (gemini-usage.sh) is a rounded share of the window, too coarse to see one run.
+run_tokens() {
+  { tr -d '\r' < "$brief_path.events.jsonl"; } 2>/dev/null | "$JQ" -cRn '
+    [inputs | fromjson? | objects] as $ev
+    | ([$ev[] | select(.event == "result") | .result.usage | objects | select(length > 0)] | last)
+      // ([$ev[] | select(.event == "step_update" and .step_update.state == "DONE")
+          | .step_update.usage | objects | select(length > 0)]
+         | if length == 0 then null
+           else reduce .[] as $u ({}; reduce ($u | keys_unsorted[]) as $k (.; .[$k] += ($u[$k] // 0)))
+           end)' 2>/dev/null || echo null
+}
+
 write_record() {
-  "$JQ" -n \
+  local tokens=null
+  [ "$1" = running ] || tokens=$(run_tokens)
+  [ -n "$tokens" ] || tokens=null
+  "$JQ" -n --argjson tokens "$tokens" \
     --arg id "$id" --arg name "$name" --arg batch "$BATCH" \
     --arg brief "$brief_path" --arg workdir "$workdir_path" \
     --arg effort "$EFFORT" --arg engine "gemini" --arg model "$MODEL" \
@@ -57,6 +76,7 @@ write_record() {
       $id, $name, $batch, $brief, $workdir, $effort, $engine, $model, $sandbox, $pid,
       $status, $exit_code, $started_at, $ended_at,
       failure: (if $failure == "" then null else $failure end),
+      $tokens,
       events: ($brief + ".events.jsonl"),
       result: ($brief + ".result"),
       log: ($brief + ".log")
@@ -194,7 +214,7 @@ fi
 write_final_record "$status" "$rc"
 prune_records
 
-echo "gemini exit=$rc  result=$BRIEF.result  log=$BRIEF.log"
+echo "gemini exit=$rc  tokens=$(run_tokens | "$JQ" -r '.total_tokens // "?"' 2>/dev/null | tr -d '\r')  result=$BRIEF.result  log=$BRIEF.log"
 grep -iE 'rate.?limit|usage limit|quota' "$brief_path.log" | tail -3
 "$(dirname "$0")/gemini-usage.sh"
 # A failed run must fail the exit code even when agy itself exited 0 (e.g. denied actions).

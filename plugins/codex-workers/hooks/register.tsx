@@ -172,10 +172,12 @@ export function parseRun(text: string, id: string): RunRecord | undefined {
   const run = json(text)
   if (!run || run.id !== id) return undefined
   const { name, batch, engine, effort, model, sandbox, pid, status, started_at, ended_at,
-    exit_code, events, result, brief, failure, handed_off_to, out, quota, live_log } = run
+    exit_code, events, result, brief, failure, handed_off_to, out, quota, live_log, tokens } = run
   const validEngine = engine === 'codex' || engine === 'gemini' || engine === 'colab' || engine === 'kaggle'
   const isGpu = isGpuEngine(validEngine ? engine : undefined)
-  const hasEffort = effort === 'low' || effort === 'medium' || effort === 'high'
+  const hasEffort = effort === 'low' || effort === 'medium' || effort === 'high' || effort === 'xhigh'
+  const totalTokens = object(tokens)?.total_tokens
+  const hasTokens = typeof totalTokens === 'number' && Number.isFinite(totalTokens) && totalTokens >= 0
   const hasSandbox = sandbox === 'read-only' || sandbox === 'workspace-write'
   const hasEvents = typeof events === 'string' && ABSOLUTE_PATH.test(events)
   const hasResult = typeof result === 'string' && ABSOLUTE_PATH.test(result)
@@ -202,6 +204,7 @@ export function parseRun(text: string, id: string): RunRecord | undefined {
     ...(typeof out === 'string' && out ? { out } : {}),
     ...(typeof quota === 'string' && quota ? { quota } : {}),
     ...(typeof live_log === 'string' && live_log ? { live_log } : {}),
+    ...(hasTokens ? { tokens: totalTokens } : {}),
   }
 }
 
@@ -649,6 +652,13 @@ export function pruneExpanded(ids: string[], workers: Worker[]): string[] {
   return ids.filter(id => present.has(id))
 }
 
+/** Token count for a pane row: 950 tok, 13.6k tok, 1.2M tok. */
+export function formatTokens(tokens: number): string {
+  if (tokens < 1000) return Math.round(tokens) + ' tok'
+  if (tokens < 999_950) return (tokens / 1000).toFixed(1).replace(/\.0$/, '') + 'k tok'
+  return (tokens / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M tok'
+}
+
 export function formatElapsed(startedAt: number, endedAt: number): string {
   const seconds = Math.max(0, Math.floor(endedAt - startedAt))
   const hours = Math.floor(seconds / 3600)
@@ -969,6 +979,7 @@ export function workerRowSegments(worker: Worker, now: number, columns: number, 
     const effortBase = record.effort ?? ''
     const effort = record.model ? effortBase + ' · ' + shortModel(record.model) : effortBase
     details = effort + (record.sandbox ? ' · ' + sandbox : '') + '  ' + elapsed
+      + (record.tokens !== undefined ? ' · ' + formatTokens(record.tokens) : '')
   }
   const segments: Segment[] = [
     { text: '  ' },
@@ -1064,6 +1075,7 @@ function finishedSummary(worker: Worker, now: number): string {
       ? `failed (exit ${record.exit_code})`
       : status
   const parts = [statusText, elapsed]
+  if (record.tokens !== undefined) parts.push(formatTokens(record.tokens))
   if (worker.resultLine) parts.push(cleanLine(worker.resultLine))
   return parts.join(' · ')
 }

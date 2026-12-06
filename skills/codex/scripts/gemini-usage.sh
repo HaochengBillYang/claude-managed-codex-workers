@@ -9,6 +9,8 @@ if [ -n "${AGY_BIN:-}" ]; then AGY=$AGY_BIN
 elif [ -x "$LOCAL_AGY" ]; then AGY=$LOCAL_AGY
 elif command -v agy >/dev/null 2>&1; then AGY=$(command -v agy)
 elif [ -x "$WIN_AGY" ]; then AGY=$WIN_AGY
+elif WINGET_AGY=$(ls "${LOCALAPPDATA:-$HOME/AppData/Local}"/Microsoft/WinGet/Packages/Google.AntigravityCLI_*/agy.exe 2>/dev/null | head -1) && [ -n "$WINGET_AGY" ]; then
+  AGY=$WINGET_AGY   # winget install Google.AntigravityCLI (its Links alias is invisible to Git Bash)
 else AGY=agy
 fi
 JQ=$(command -v jq) || JQ=/usr/bin/jq

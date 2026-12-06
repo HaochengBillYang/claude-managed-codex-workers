@@ -22,7 +22,7 @@ exit 1
 EOF
 chmod +x "$TEMP/bin/agy"
 
-stub() { printf '#!/bin/bash\nif [ "${1:-}" = "--print" ] && [ "${2:-}" = "/usage" ]; then exit 0; fi\n%s\n' "$2" > "$TEMP/bin/$1"; chmod +x "$TEMP/bin/$1"; }
+stub() { printf '#!/bin/bash\nif { [ "${1:-}" = "--print" ] && [ "${2:-}" = "/usage" ]; } || [ "${1:-}" = usage ]; then exit 0; fi\n%s\n' "$2" > "$TEMP/bin/$1"; chmod +x "$TEMP/bin/$1"; }
 stub ok '
 echo "{\"event\":\"init\",\"conversation_id\":\"c1\",\"init\":{\"model\":\"gemini-4-hydrogen-low\"}}"
 echo "{\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"2\"}}"
@@ -102,6 +102,27 @@ if [ "$took" -lt 20 ]; then ok "the watchdog stops it well before the stub's 30 
 expect 'a usage limit on stderr is rate_limit'       "$(run_case c limit)"    'failed rate_limit'
 expect 'a quota error in result is rate_limit'       "$(run_case r reslimit)" 'failed rate_limit'
 expect '"quota" in agent_response is not a limit'    "$(run_case e quotaout)" 'failed error'
+
+# Per-run tokens: agy reports usage per finished step and in total on the result event.
+stub tok '
+echo "{\"event\":\"init\",\"conversation_id\":\"t1\"}"
+echo "{\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10,\"thinking_tokens\":5,\"cache_read_tokens\":0,\"total_tokens\":110}}}"
+echo "{\"event\":\"result\",\"result\":{\"conversation_id\":\"t1\",\"status\":\"SUCCESS\",\"response\":\"ok\",\"usage\":{\"input_tokens\":13362,\"output_tokens\":261,\"thinking_tokens\":198,\"cache_read_tokens\":8992,\"total_tokens\":13623}}}"
+exit 0'
+stub tokpart '
+echo "{\"event\":\"init\",\"conversation_id\":\"t2\"}"
+echo "{\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"usage\":{\"input_tokens\":100,\"output_tokens\":10,\"total_tokens\":110}}}"
+echo "{\"event\":\"step_update\",\"step_update\":{\"step_index\":2,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"usage\":{\"input_tokens\":999,\"total_tokens\":999}}}"
+echo "{\"event\":\"step_update\",\"step_update\":{\"step_index\":3,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"usage\":{\"input_tokens\":50,\"output_tokens\":5,\"total_tokens\":55}}}"
+exit 1'
+run_case t tok >/dev/null
+expect 'the record keeps the result event token usage' \
+  "$(jq -c '.tokens | [.input_tokens, .output_tokens, .thinking_tokens, .cache_read_tokens, .total_tokens]' "$TEMP/runs-t"/*.json)" '[13362,261,198,8992,13623]'
+expect 'the wrapper prints the total tokens' "$(run_stub t3 tok 2>/dev/null | grep -o 'tokens=[0-9?]*' | head -1)" 'tokens=13623'
+run_case u tokpart >/dev/null
+expect 'without a result event, tokens sum the finished steps only' \
+  "$(jq -c '.tokens | [.input_tokens, .output_tokens, .total_tokens]' "$TEMP/runs-u"/*.json)" '[150,15,165]'
+expect 'a run with no usage reported records tokens null' "$(jq -c '.tokens' "$TEMP/runs-a"/*.json)" 'null'
 
 # Sleep simulation (see test_codex_run.sh): a clock jump must not count as silence.
 stub sleepy '
@@ -282,11 +303,16 @@ echo '== gemini-run.sh resolves a symlinked workdir (macOS /var -> /private/var)
 stub where 'printf "%s\n" "$PWD" > "$WHERE_OUT"
 echo "{\"event\":\"result\",\"result\":{\"conversation_id\":\"w1\",\"status\":\"SUCCESS\",\"response\":\"ok\\n\"}}"; exit 0'
 mkdir -p "$TEMP/realdir"; ln -s "$TEMP/realdir" "$TEMP/linkdir"
+if [ ! -L "$TEMP/linkdir" ]; then
+  # Git Bash copies instead of linking unless Windows symlinks are enabled; nothing to resolve then.
+  echo '  SKIP symlinked workdir (ln -s made a copy: no symlink support here)'
+else
 printf '# brief\n' > "$TEMP/realdir/w.md"
 WHERE_OUT="$TEMP/where.out" AGY_BIN="$TEMP/bin/where" CODEX_RUNS_DIR="$TEMP/runs-w" CODEX_IDLE_TIMEOUT=2 CODEX_WATCHDOG_INTERVAL=1 \
   "$RUN" low workspace-write "$TEMP/linkdir" "$TEMP/linkdir/w.md" >/dev/null 2>&1
 expect 'agy runs with the physical workdir as $PWD' "$(cat "$TEMP/where.out" 2>/dev/null)" "$(cd "$TEMP/realdir" && pwd -P)"
 expect 'the run record keeps the workdir as given' "$(jq -r .workdir "$TEMP/runs-w"/*.json)" "$TEMP/linkdir"
+fi
 
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

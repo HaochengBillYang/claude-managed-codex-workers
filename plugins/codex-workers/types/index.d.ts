@@ -7,7 +7,7 @@ export type RunRecord = {
   name: string
   batch: string
   engine?: RunEngine
-  effort?: 'low' | 'medium' | 'high'
+  effort?: 'low' | 'medium' | 'high' | 'xhigh'
   /** Model id (e.g. gpt-6.2-sol, gemini-4-hydrogen-low, T4, T4x2, V5E1, CPU); absent in older records. */
   model?: string
   sandbox?: 'read-only' | 'workspace-write'
@@ -24,6 +24,8 @@ export type RunRecord = {
   out?: string
   quota?: string
   live_log?: string
+  /** Total tokens the run used, as the engine reported them (gemini-run.sh records agy's usage); absent if unknown. */
+  tokens?: number
 }
 
 export type ProgressInfo = {

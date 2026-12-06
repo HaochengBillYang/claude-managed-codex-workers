@@ -48,8 +48,10 @@ fi
 
 # 2. Skill -------------------------------------------------------------------
 if [ -d "$SKILL_DST" ] && ! diff -rq "$REPO_DIR/skills/codex" "$SKILL_DST" >/dev/null 2>&1; then
-  mv "$SKILL_DST" "$SKILL_DST.bak-$STAMP"
-  say "Backed up existing skill to $SKILL_DST.bak-$STAMP"
+  # Back up outside skills/: Claude Code loads every folder there, so a backup became a second "codex" skill.
+  mkdir -p "$CLAUDE_DIR/skill-backups"
+  mv "$SKILL_DST" "$CLAUDE_DIR/skill-backups/codex.bak-$STAMP"
+  say "Backed up existing skill to $CLAUDE_DIR/skill-backups/codex.bak-$STAMP"
 fi
 mkdir -p "$CLAUDE_DIR/skills"
 rm -rf "$SKILL_DST"

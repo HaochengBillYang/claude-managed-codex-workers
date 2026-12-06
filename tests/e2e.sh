@@ -80,7 +80,14 @@ EOF
 fi
 fi  # codex_live
 
-AGY=${AGY_BIN:-$HOME/.local/bin/agy}
+# Same agy lookup as the Gemini scripts: AGY_BIN, ~/.local/bin, PATH, the Windows installer, winget.
+AGY=${AGY_BIN:-}
+if [ -z "$AGY" ]; then
+  for c in "$HOME/.local/bin/agy" "$(command -v agy 2>/dev/null)" "${LOCALAPPDATA:-$HOME/AppData/Local}/agy/bin/agy.exe" \
+           "$(ls "${LOCALAPPDATA:-$HOME/AppData/Local}"/Microsoft/WinGet/Packages/Google.AntigravityCLI_*/agy.exe 2>/dev/null | head -1)"; do
+    [ -n "$c" ] && [ -x "$c" ] && { AGY=$c; break; }
+  done
+fi
 if [ $GEMINI = yes ] && [ -x "$AGY" ]; then
   echo "== 4b. Gemini lane (agy)"
   gstatus=$("$SCRIPTS/gemini-usage.sh" 2>&1 | tail -1)
@@ -102,10 +109,12 @@ EOF
       check "gemini-run.sh exited 0" test $grc -eq 0
       check "gemini worker wrote the file" sh -c "[ \"\$(cat '$WORK/gemini/e2e.txt' 2>/dev/null)\" = gemini-ok ]"
       check "gemini event stream has init and result" sh -c "grep -q '\"event\":\"init\"' '$WORK/gemini/brief-gemini.md.events.jsonl' && grep -q '\"event\":\"result\"' '$WORK/gemini/brief-gemini.md.events.jsonl'"
-      grec=$(grep -l "\"brief\": \"$WORK/gemini/brief-gemini.md\"" "$RUNS"/*.json 2>/dev/null | head -1)
+      grec=$(grep -l "\"brief\": \"$WORK_REC/gemini/brief-gemini.md\"" "$RUNS"/*.json 2>/dev/null | head -1)
       check "gemini run record written" test -n "$grec"
       [ -n "$grec" ] && check "gemini record: engine=gemini, status=done, exit_code=0" \
-        jq -e '.engine=="gemini" and .status=="done" and .exit_code==0' "$grec"
+        "$JQ" -e '.engine=="gemini" and .status=="done" and .exit_code==0' "$grec"
+      [ -n "$grec" ] && check "gemini record has the run's token usage" "$JQ" -e '.tokens.total_tokens > 0' "$grec"
+      [ -n "$grec" ] && echo "     tokens: $("$JQ" -c '.tokens' "$grec" | tr -d '\r')"
       ;;
   esac
 fi

@@ -122,5 +122,13 @@ check 'existing allow rules are preserved without duplicates' jq -e --argjson ru
 check 'repeat settings backup matches the pre-install settings' settings_backup_matches "$TEMP/existing-settings.json"
 check '--no-plugin skips the Claude CLI on both runs' test ! -e "$HOME/claude-called"
 
+echo '== Reinstall over a changed skill'
+printf 'local edit\n' >> "$SKILL/SKILL.md" || exit 1
+check 'install.sh --no-plugin succeeds over a changed skill' install
+check 'the changed skill is backed up outside skills/ (Claude Code would load it as a skill)' \
+  sh -c 'grep -q "local edit" "$1"/.claude/skill-backups/codex.bak-*/SKILL.md' _ "$HOME"
+check 'no backup folder is left in skills/' sh -c '! ls -d "$1"/.claude/skills/codex.bak-* >/dev/null 2>&1' _ "$HOME"
+check 'the reinstalled skill matches skills/codex again' diff -r "$REPO/skills/codex" "$SKILL"
+
 echo "== $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

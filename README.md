@@ -54,7 +54,7 @@ Codex   5h █░░░░░░░░░    9%  resets 23:10       wk ██░
 
 ## Install on a new machine (macOS or Windows)
 
-Requirements: [Claude Code](https://claude.com/claude-code), plus the ChatGPT/Codex desktop app (which bundles the Codex CLI) or the standalone `codex` CLI, signed in. On Windows, run everything in Git Bash and install jq with `winget install jqlang.jq`. See [setup.md](setup.md#windows-verified-2026-11-21-windows-10-git-bash). The Gemini, Colab and Kaggle lanes are not ported to Windows yet: they are optional backlog, listed in [docs/windows-port.md](docs/windows-port.md#backlog-google--kaggle-lanes-set-up-later).
+Requirements: [Claude Code](https://claude.com/claude-code), plus the ChatGPT/Codex desktop app (which bundles the Codex CLI) or the standalone `codex` CLI, signed in. On Windows, run everything in Git Bash and install jq with `winget install jqlang.jq`. See [setup.md](setup.md#windows-verified-2026-11-21-windows-10-git-bash). The Gemini lane runs on Windows too (`agy.exe`, see [docs/windows-port.md](docs/windows-port.md#gemini-lane-on-windows-done-2026-12-05)). The Colab and Kaggle lanes are not ported yet: they are optional backlog, listed in [docs/windows-port.md](docs/windows-port.md#backlog-colab--kaggle-lanes-set-up-later).
 
 ```bash
 git clone https://github.com/HaochengBillYang/claude-managed-codex-workers.git

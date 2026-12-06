@@ -239,7 +239,12 @@ else
 fi
 
 echo '== 5. colab-usage.py direct parsing & defensive shape tests'
-if command -v python3 >/dev/null 2>&1; then
+# A python3 that runs: the Windows Store alias exists on PATH but only prints "Python was not found".
+PY3=
+for c in python3 python; do
+  if command -v "$c" >/dev/null 2>&1 && "$c" -c "import sys" >/dev/null 2>&1; then PY3=$c; break; fi
+done
+if [ -n "$PY3" ]; then
   cat > "$TEMP/stub_pkg/colab_cli/__init__.py" <<'PY'
 PY
   cat > "$TEMP/stub_pkg/colab_cli/client.py" <<'PY'
@@ -278,35 +283,35 @@ class _State:
 state = _State()
 PY
 
-  py_out=$(PYTHONPATH="$TEMP/stub_pkg" STUB_HTTP_BODY=$')]}\'\n[0, 0.08, 1, ["T4"], ["H100","G4","A100","L4"], [4497, 1796216351], ["V5E1"], ["V6E1"]]' python3 "$COLAB_PY_SCRIPT")
+  py_out=$(PYTHONPATH="$TEMP/stub_pkg" STUB_HTTP_BODY=$')]}\'\n[0, 0.08, 1, ["T4"], ["H100","G4","A100","L4"], [4497, 1796216351], ["V5E1"], ["V6E1"]]' "$PY3" "$COLAB_PY_SCRIPT")
   if jq -e '.paid_units == 0 and .rate_per_h == 0.08 and .active_sessions == 1 and .eligible_gpus == ["T4"] and .free_quota == 4497 and .free_refill_at == 1796216351 and .eligible_tpus == ["V5E1"]' >/dev/null 2>&1 <<<"$py_out"; then
     ok 'colab-usage.py parses XSSI-prefixed live response shape'
   else
     bad "colab-usage.py live shape parse failed: $py_out"
   fi
 
-  py_out=$(PYTHONPATH="$TEMP/stub_pkg" STUB_HTTP_BODY='[2.5, 0.1, 0, ["T4"], [], "bad", 99]' python3 "$COLAB_PY_SCRIPT")
+  py_out=$(PYTHONPATH="$TEMP/stub_pkg" STUB_HTTP_BODY='[2.5, 0.1, 0, ["T4"], [], "bad", 99]' "$PY3" "$COLAB_PY_SCRIPT")
   if jq -e '.paid_units == 2.5 and .rate_per_h == 0.1 and .active_sessions == 0 and .eligible_gpus == ["T4"] and (has("free_quota") | not) and (has("eligible_tpus") | not)' >/dev/null 2>&1 <<<"$py_out"; then
     ok 'colab-usage.py omits unexpected [5]-[7] shapes while keeping certain fields'
   else
     bad "colab-usage.py defensive parse failed: $py_out"
   fi
 
-  py_out=$(PYTHONPATH="$TEMP/stub_pkg" STUB_HTTP_STATUS=401 STUB_HTTP_BODY='secret-cookie-xyz' python3 "$COLAB_PY_SCRIPT")
+  py_out=$(PYTHONPATH="$TEMP/stub_pkg" STUB_HTTP_STATUS=401 STUB_HTTP_BODY='secret-cookie-xyz' "$PY3" "$COLAB_PY_SCRIPT")
   if jq -e '.error == "not signed in"' >/dev/null 2>&1 <<<"$py_out" && [[ $py_out != *"secret-cookie-xyz"* ]]; then
     ok 'colab-usage.py handles HTTP 401 without leaking body'
   else
     bad "colab-usage.py 401 failed: $py_out"
   fi
 
-  py_out=$(PYTHONPATH="$TEMP/stub_pkg" STUB_NO_CLIENT=1 python3 "$COLAB_PY_SCRIPT")
+  py_out=$(PYTHONPATH="$TEMP/stub_pkg" STUB_NO_CLIENT=1 "$PY3" "$COLAB_PY_SCRIPT")
   if jq -e '.error == "not signed in"' >/dev/null 2>&1 <<<"$py_out" && [[ $py_out != *"secret-cookie-xyz"* ]]; then
     ok 'colab-usage.py handles auth error without leaking credentials'
   else
     bad "colab-usage.py auth error failed: $py_out"
   fi
 
-  py_out=$(python3 -I "$COLAB_PY_SCRIPT")
+  py_out=$("$PY3" -I "$COLAB_PY_SCRIPT")
   if jq -e '.error == "colab_cli not installed"' >/dev/null 2>&1 <<<"$py_out"; then
     ok 'colab-usage.py handles missing colab_cli under -I'
   else

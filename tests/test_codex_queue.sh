@@ -51,7 +51,11 @@ sleep 3
 EOF
 cat > "$TEMP/gemini usage stub" <<'EOF'
 #!/bin/bash
-printf 'Gemini usage (live)\n  5-hour window: %s%% used, resets 06:49\nSTATUS=%s\n' "${GEMINI_TEST_5H:-50}" "${GEMINI_TEST_STATUS:-UNKNOWN}"
+if [[ ${GEMINI_TEST_5H:-50} == none ]]; then   # weekly-only tier (Google AI Pro on Windows), with CRLF line ends
+  printf 'Gemini usage (live)\r\n  5-hour window: none on this tier\r\n  Weekly window: %s%% used (50%% of week elapsed), resets Tue Dec 08 15:35\r\nSTATUS=%s\r\n' "${GEMINI_TEST_WK:-50}" "${GEMINI_TEST_STATUS:-UNKNOWN}"
+else
+  printf 'Gemini usage (live)\n  5-hour window: %s%% used, resets 06:49\nSTATUS=%s\n' "${GEMINI_TEST_5H:-50}" "${GEMINI_TEST_STATUS:-UNKNOWN}"
+fi
 EOF
 cat > "$TEMP/gemini run stub" <<'EOF'
 #!/bin/bash
@@ -391,6 +395,16 @@ fixture auto-headroom-tie
 h3=$(enqueue low h3 --engine auto) || exit 1
 CODEX_TEST_5H=40 GEMINI_TEST_5H=40 "$QUEUE" drain >/dev/null || exit 1
 check 'a headroom tie goes to Codex' jq -e '.launched_engine == "codex"' "$CODEX_QUEUE_DIR/$h3.json"
+fixture auto-weekly-only-gemini
+h4=$(enqueue low h4 --engine auto) || exit 1
+CODEX_TEST_5H=30 GEMINI_TEST_5H=none GEMINI_TEST_WK=20 "$QUEUE" drain >/dev/null || exit 1
+check 'auto uses weekly use for a Gemini tier with no 5h window (20% < 30%: Gemini)' \
+  jq -e '.launched_engine == "gemini"' "$CODEX_QUEUE_DIR/$h4.json"
+fixture auto-weekly-only-codex
+h5=$(enqueue low h5 --engine auto) || exit 1
+CODEX_TEST_5H=30 GEMINI_TEST_5H=none GEMINI_TEST_WK=70 "$QUEUE" drain >/dev/null || exit 1
+check 'auto stays on Codex when a weekly-only Gemini tier is more used (70% > 30%)' \
+  jq -e '.launched_engine == "codex"' "$CODEX_QUEUE_DIR/$h5.json"
 unset GEMINI_AUTO
 
 fixture per-engine-slots
