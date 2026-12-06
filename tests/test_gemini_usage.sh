@@ -133,5 +133,75 @@ else
   bad "missing buckets (got: ${output##*$'\n'})"
 fi
 
+echo '== Gemini usage never turns into a model call'
+# A stub that logs each call ("MSYS_NO_PATHCONV|args") and answers like agy: `usage --json` per
+# $USAGE_MODE, `--print /usage` with the slash-command reply, anything else like a prompt.
+CALLS=$TEMP/agy-calls
+cat > "$STUB_AGY" <<EOF
+#!/bin/bash
+printf '%s|%s\n' "\${MSYS_NO_PATHCONV:-}" "\$*" >> "$CALLS"
+reply='{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.6,"reset_time":"$WEEKLY_ISO"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.5,"reset_time":"$PRIMARY_ISO"}]}]}}}'
+if [ "\$1" = usage ]; then
+  case \$USAGE_MODE in
+    nogroups) echo '{"status":"SUCCESS","command":{"name":"usage","data":{}}}' ;;
+    unknown)  echo "unknown command: usage" >&2; exit 2 ;;
+    help)     echo "Usage: agy [options] [prompt]" ;;
+  esac
+elif [ "\$1" = --print ] && [ "\$2" = /usage ]; then echo "\$reply"
+else echo '{"status":"SUCCESS","response":"answered as a prompt"}'
+fi
+EOF
+chmod +x "$STUB_AGY"
+calls() { cat "$CALLS" 2>/dev/null | tr '\n' ';'; }
+
+: > "$CALLS"
+output=$(USAGE_MODE=nogroups AGY_BIN="$STUB_AGY" "$USAGE" 2>&1)
+if [[ ${output##*$'\n'} == "STATUS=UNKNOWN REASON=unreadable_usage" && $(calls) == '|usage --json;' ]]; then
+  ok 'a usage reply without buckets is unreadable, with no --print fallback'
+else
+  bad "usage reply without buckets (got: ${output##*$'\n'}; calls: $(calls))"
+fi
+
+for mode in unknown help; do
+  : > "$CALLS"
+  output=$(USAGE_MODE=$mode AGY_BIN="$STUB_AGY" "$USAGE" 2>&1)
+  if [[ ${output##*$'\n'} == STATUS=OK* && $(calls) == '|usage --json;1|--print /usage --output-format json;' ]]; then
+    ok "an agy without the usage subcommand ($mode) falls back to /usage with path conversion off"
+  else
+    bad "fallback for $mode (got: ${output##*$'\n'}; calls: $(calls))"
+  fi
+done
+
+# No jq anywhere: report it and never call agy (its answer could not be read anyway).
+NOJQ_PATH=$TEMP/bin:/usr/bin:/bin
+if PATH=$NOJQ_PATH command -v jq >/dev/null 2>&1; then
+  echo '  SKIP no-jq case (jq is in /usr/bin or /bin here)'
+else
+  : > "$CALLS"
+  output=$(PATH=$NOJQ_PATH LOCALAPPDATA=$TEMP/no-localappdata USAGE_MODE=unknown AGY_BIN="$STUB_AGY" "$USAGE" 2>&1)
+  if [[ ${output##*$'\n'} == "STATUS=UNKNOWN REASON=no_jq" && -z $(calls) ]]; then
+    ok 'without jq it reports REASON=no_jq and never calls agy'
+  else
+    bad "no jq (got: ${output##*$'\n'}; calls: $(calls))"
+  fi
+fi
+
+# Windows: a winget jq.exe that is not on PATH (plugin-launched shells) is still found.
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    REAL_JQ=$(command -v jq 2>/dev/null || ls "${LOCALAPPDATA:-}"/Microsoft/WinGet/Packages/jqlang.jq_*/jq.exe 2>/dev/null | head -1)
+    if [ -z "$REAL_JQ" ] || PATH=$NOJQ_PATH command -v jq >/dev/null 2>&1; then
+      echo '  SKIP winget jq case (no jq to copy, or jq in /usr/bin)'
+    else
+      mkdir -p "$TEMP/la/Microsoft/WinGet/Packages/jqlang.jq_test" && cp "$REAL_JQ" "$TEMP/la/Microsoft/WinGet/Packages/jqlang.jq_test/jq.exe"
+      output=$(PATH=$NOJQ_PATH LOCALAPPDATA=$TEMP/la USAGE_MODE=unknown AGY_BIN="$STUB_AGY" "$USAGE" 2>&1)
+      if [[ ${output##*$'\n'} == STATUS=OK* ]]; then
+        ok 'a winget jq.exe outside PATH is found'
+      else
+        bad "winget jq outside PATH (got: ${output##*$'\n'})"
+      fi
+    fi ;;
+esac
+
 echo "== $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

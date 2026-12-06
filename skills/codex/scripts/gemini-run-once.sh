@@ -12,6 +12,7 @@ elif WINGET_AGY=$(ls "${LOCALAPPDATA:-$HOME/AppData/Local}"/Microsoft/WinGet/Pac
   AGY=$WINGET_AGY   # winget install Google.AntigravityCLI (its Links alias is invisible to Git Bash)
 else AGY=agy
 fi
+. "$(dirname "${BASH_SOURCE[0]}")/portable.sh"   # Windows: jq shim (no-op elsewhere)
 JQ=$(command -v jq) || JQ=/usr/bin/jq
 RUNS_DIR=${CODEX_RUNS_DIR:-"$HOME/.claude/codex-runs"}
 BATCH=${CODEX_BATCH:-adhoc}

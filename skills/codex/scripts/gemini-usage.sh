@@ -1,5 +1,5 @@
 #!/bin/bash
-# Prints Gemini (agy) rate-limit status from `agy --print "/usage" --output-format json`.
+# Prints Gemini (agy) rate-limit status from `agy usage --json` (older agy: `agy --print "/usage"`).
 # Last line is machine-readable: STATUS=OK|THROTTLE|SQUEEZE|BLOCKED|UNKNOWN [UNTIL=..] [REASON=..]
 set -u
 
@@ -13,14 +13,25 @@ elif WINGET_AGY=$(ls "${LOCALAPPDATA:-$HOME/AppData/Local}"/Microsoft/WinGet/Pac
   AGY=$WINGET_AGY   # winget install Google.AntigravityCLI (its Links alias is invisible to Git Bash)
 else AGY=agy
 fi
+. "$(dirname "${BASH_SOURCE[0]}")/portable.sh"   # Windows: jq shim (no-op elsewhere)
 JQ=$(command -v jq) || JQ=/usr/bin/jq
 NOW=$(date +%s)
 
+# Without jq nothing below can read agy's answer: say so, and never call agy.
+"$JQ" -n 1 >/dev/null 2>&1 || {
+  echo "Gemini usage unavailable (jq not found: winget install jqlang.jq / brew install jq)."
+  echo "STATUS=UNKNOWN REASON=no_jq"
+  exit 0
+}
+
 # Newer agy (Windows 1.5.x) has a `usage` subcommand; older builds took the /usage slash command.
+# Fall back only when the subcommand fails or is not an agy JSON reply (an old agy's help text).
+# MSYS_NO_PATHCONV keeps Git Bash from turning "/usage" into C:/Program Files/Git/usage, which
+# agy then answers as a prompt (a real model call, ~20k tokens) instead of the slash command.
 out=$("$AGY" usage --json 2>&1)
 rc=$?
-if [ "$rc" -ne 0 ] || ! "$JQ" -e '.command.data.groups' <<<"$out" >/dev/null 2>&1; then
-  out=$("$AGY" --print "/usage" --output-format json 2>&1)
+if [ "$rc" -ne 0 ] || ! "$JQ" -e 'type == "object" and has("status")' <<<"$out" >/dev/null 2>&1; then
+  out=$(MSYS_NO_PATHCONV=1 "$AGY" --print "/usage" --output-format json 2>&1)
   rc=$?
 fi
 if [ "$rc" -ne 0 ]; then

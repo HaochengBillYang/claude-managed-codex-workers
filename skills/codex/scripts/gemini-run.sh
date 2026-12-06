@@ -8,6 +8,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd) || exit 1
 once=$here/gemini-run-once.sh
 RUNS_DIR=${CODEX_RUNS_DIR:-"$HOME/.claude/codex-runs"}
+. "$(dirname "${BASH_SOURCE[0]}")/portable.sh"   # Windows: jq shim (no-op elsewhere)
 JQ=$(command -v jq) || JQ=/usr/bin/jq
 [ $# -eq 4 ] || { echo "usage: gemini-run.sh <effort> <sandbox> <workdir> <brief-file>" >&2; exit 2; }
 brief=$4
