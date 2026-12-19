@@ -59,6 +59,7 @@ The owner's Google AI Pro (a free year, trial-tier entitlement: Gemini 4 Hydroge
   - The Gemini watchdog is 5 min of awake silence (`GEMINI_IDLE_TIMEOUT`), because agy can hang after finishing.
   - `gemini-run.sh` retries ONCE on `stalled` or an agy authentication failure (seen right after the Mac woke). It keeps the first attempt as `<brief>.attempt1.*`; `GEMINI_RETRY=0` disables the retry.
   - The core runner is `gemini-run-once.sh`.
+  - **No login tabs:** `agy` opens a Google login tab whenever its token refresh fails, even for a moment offline. Every script that runs `agy` must put `scripts/no-browser` first in `PATH`; its `open` blocks the tab and ends the login attempt. To sign in again, run `agy` yourself in Terminal.app.
   - Keep the Mac on the adapter: sleep on battery stalls every worker.
 - **`--engine auto`:** an auto entry goes to whichever allowed engine has more 5h headroom (a tie goes to Codex). The owner decided this on 2026-12-01, and it has been on by default since Gemini passed all its gates the same day: unit tests, rate limiter, 10/10 live runs, the queue demo and e2e. `GEMINI_AUTO=0` keeps auto Codex-only.
 - **Data scope:** the owner allows Gemini everything Claude sees.

@@ -1,0 +1,10 @@
+#!/bin/bash
+# Stands in for macOS `open` while our scripts run agy (they put this directory first in PATH).
+# When agy cannot refresh its token, even for a moment offline after the Mac wakes, it opens a Google
+# login tab. The pane polls agy every 30 s per session, so that flooded the owner's browser.
+# Nothing here may open a browser. A login attempt also ends agy at once instead of after its 60 s wait.
+case ${1:-} in
+  https://accounts.google.com/*) kill -TERM "$PPID" 2>/dev/null ;;
+esac
+echo "open: blocked, background Gemini runs never open apps or a browser" >&2
+exit 1

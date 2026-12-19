@@ -133,5 +133,28 @@ else
   bad "missing buckets (got: ${output##*$'\n'})"
 fi
 
+echo '== A failed sign-in never opens a browser tab'
+# The real agy calls `open <login URL>` through PATH, then waits 60 s. A recording `open` stands in for
+# the system one, so a regression is recorded here and never reaches a real browser.
+printf '#!/bin/bash\necho "$1" >> "%s"\n' "$TEMP/opened" > "$TEMP/bin/open"
+chmod +x "$TEMP/bin/open"
+cat > "$STUB_AGY" <<'EOF'
+#!/bin/bash
+trap 'echo "Error: authentication interrupted." >&2; exit 1' TERM
+echo "Authentication required. Please visit the URL to log in:" >&2
+open 'https://accounts.google.com/o/oauth2/auth?x=1'
+_n=0; while [ $_n -lt 100 ]; do sleep 0.1; _n=$((_n+1)); done  # bounded: ~10 s
+exit 1
+EOF
+chmod +x "$STUB_AGY"
+started=$SECONDS
+output=$(AGY_BIN="$STUB_AGY" "$USAGE" 2>&1)
+took=$((SECONDS - started))
+if [[ ! -e $TEMP/opened ]]; then ok 'the login URL never reaches the system open'
+else bad 'the login URL reached the system open'; fi
+if [[ ${output##*$'\n'} == "STATUS=UNKNOWN REASON=not_signed_in" ]]; then ok 'a blocked login reports not_signed_in'
+else bad "a blocked login (got: ${output##*$'\n'})"; fi
+if [[ $took -lt 5 ]]; then ok 'a blocked login ends at once'; else bad "a blocked login took ${took}s"; fi
+
 echo "== $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

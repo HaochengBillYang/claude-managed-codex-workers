@@ -111,7 +111,9 @@ on_signal() {
 trap on_signal INT TERM HUP
 
 # cd -P: agy compares resolved write targets with the workspace path, so the workspace must be physical (macOS /var -> /private/var).
-(cd -P "$DIR" && exec "$AGY" --print "$prompt" --model "$MODEL" --sandbox \
+# no-browser/open: a failed token refresh must fail the run, never open a login tab.
+NO_BROWSER=$(cd "$(dirname "$0")" && pwd)/no-browser
+(cd -P "$DIR" && PATH="$NO_BROWSER:$PATH" && exec "$AGY" --print "$prompt" --model "$MODEL" --sandbox \
   --settings '{"permissions":{"allow":["command(*)"]}}' \
   --output-format stream-json --print-timeout 0 \
   ${MODE_ARGS[@]+"${MODE_ARGS[@]}"}) \

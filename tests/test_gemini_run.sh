@@ -288,5 +288,15 @@ WHERE_OUT="$TEMP/where.out" AGY_BIN="$TEMP/bin/where" CODEX_RUNS_DIR="$TEMP/runs
 expect 'agy runs with the physical workdir as $PWD' "$(cat "$TEMP/where.out" 2>/dev/null)" "$(cd "$TEMP/realdir" && pwd -P)"
 expect 'the run record keeps the workdir as given' "$(jq -r .workdir "$TEMP/runs-w"/*.json)" "$TEMP/linkdir"
 
+echo '== gemini-run.sh never opens a login tab'
+printf '#!/bin/bash\necho "$1" >> "%s"\n' "$TEMP/opened" > "$TEMP/bin/open"; chmod +x "$TEMP/bin/open"
+stub login 'trap '\''echo "Error: authentication interrupted." >&2; exit 1'\'' TERM
+open "https://accounts.google.com/o/oauth2/auth?x=1"
+_n=0; while [ $_n -lt 100 ]; do sleep 0.1; _n=$((_n+1)); done  # bounded: ~10 s
+exit 1'
+export PATH="$TEMP/bin:$PATH"
+expect 'a run that cannot sign in is recorded as a failed error' "$(run_case nl login)" 'failed error'
+if [ ! -e "$TEMP/opened" ]; then ok 'the login URL never reaches the system open'; else bad 'the login URL reached the system open'; fi
+
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

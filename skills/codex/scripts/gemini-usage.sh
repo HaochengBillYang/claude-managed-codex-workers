@@ -11,11 +11,13 @@ fi
 JQ=$(command -v jq) || JQ=/usr/bin/jq
 NOW=$(date +%s)
 
-out=$("$AGY" --print "/usage" --output-format json 2>&1)
+# no-browser/open: agy must never open a login tab from a background poll.
+NO_BROWSER=$(cd "$(dirname "$0")" && pwd)/no-browser
+out=$(PATH="$NO_BROWSER:$PATH" "$AGY" --print "/usage" --output-format json 2>&1 </dev/null)
 rc=$?
 if [ "$rc" -ne 0 ]; then
-  if printf '%s\n' "$out" | grep -qi 'sign in'; then
-    echo "Gemini usage unavailable (not signed in)."
+  if printf '%s\n' "$out" | grep -qiE 'sign in|log in|authentication (required|failed|interrupted)'; then
+    echo "Gemini usage unavailable (not signed in, or offline)."
     echo "STATUS=UNKNOWN REASON=not_signed_in"
   else
     echo "Gemini usage unavailable (agy exit $rc)."
