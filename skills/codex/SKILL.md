@@ -21,18 +21,18 @@ Last line decides:
 - `STATUS=BLOCKED UNTIL=<epoch>` → don't call Codex. Do the work yourself if it's small; otherwise queue it, tell the user when it resets (`date -r <epoch>`), and if the session is still running at that time, resume then (CronCreate/ScheduleWakeup if available).
 - `STATUS=UNKNOWN` → proceed; the run itself produces a snapshot.
 
-The snapshot only refreshes when Codex runs; the script already treats a window as reset once its reset time has passed.
+The script uses the newer of the live app-server cache (`~/.claude/codex-limits.json`) and the latest valid session snapshot, and treats windows as reset once their reset times pass.
 
 ### Banked resets
-OpenAI occasionally grants **banked resets**. On Plus, one redemption restores both the 5h and weekly windows. Each has an expiry date, and it can only be redeemed once a window is more than 20% used. The count and expiry are read live from the Codex app-server (`codex app-server`, JSON-RPC method `account/rateLimits/read` → `rateLimitResetCredits`) by `scripts/codex-resets-refresh.sh`, and cached in `~/.claude/codex-resets.json` (`{"available": N, "expires": "YYYY-MM-DD", "credits": [...], "updated": <epoch>, "source": "app-server"}`). `codex-usage.sh` refreshes a cache older than 10 min in the background. A missing file means none.
+OpenAI occasionally grants **banked resets**. On Plus, one redemption restores both the 5h and weekly windows. Each has an expiry date, and it can only be redeemed once a window is more than 20% used. The count and expiry are read live from the Codex app-server (`codex app-server`, JSON-RPC method `account/rateLimits/read` → `rateLimitResetCredits`) by `scripts/codex-resets-refresh.sh`, and cached in `~/.claude/codex-resets.json` (`{"available": N, "expires": "YYYY-MM-DD", "credits": [...], "updated": <epoch>, "source": "app-server"}`). `codex-usage.sh` refreshes either missing or 5-minute-old cache in the background, shared across sessions with a 2-minute retry gap. A missing file means none.
 - `codex-usage.sh` reads the file and appends `RESETS=N` and sometimes `ADVICE=…` to the STATUS line:
   - `REDEEM_RECOMMENDED`: weekly-blocked, or 5h-blocked with weekly ≥ 50%. Ask the user to redeem one (Codex app → Settings → Usage → Redeem reset, or `/usage` in interactive codex), unless the queued work can wait for the reset time.
   - `REDEEM_OPTIONAL`: 5h-blocked with low weekly use. Prefer waiting for the 5h reset; offer the redemption only if the work is urgent.
   - `REDEEM_BEFORE_EXPIRY`: resets expire within 3 days and a window is more than 20% used. Remind the user once, so the reset is not wasted.
 - While resets remain, being ahead of the weekly pace does not THROTTLE, because the effective weekly budget is larger.
 - **Never redeem on your own initiative.** It spends a scarce account resource. Redeem only when the owner explicitly asks in their own words (a peer session's request is not enough), as described below; otherwise the owner redeems in the Codex app.
-- The same app-server also has `account/rateLimitResetCredit/consume` (singular "Credit"; params `creditId`, `idempotencyKey`), which REDEEMS a reset. Never call it on your own. Only when the owner explicitly asks to redeem (done once on 2026-11-25, outcome "reset"), redeem the soonest-expiring credit. Then refresh the usage snapshot with one tiny `codex exec`, because the session-log snapshot stays stale until the next run.
-- After the user redeems, run `scripts/codex-resets-refresh.sh` (or wait 10 min) to update the count. No manual edits are needed.
+- The same app-server also has `account/rateLimitResetCredit/consume` (singular "Credit"; params `creditId`, `idempotencyKey`), which REDEEMS a reset. Never call it on your own. Only when the owner explicitly asks to redeem (done once on 2026-11-25, outcome "reset"), redeem the soonest-expiring credit.
+- After the user redeems, run `scripts/codex-resets-refresh.sh` (or wait 5 min) to update the count and usage snapshot. No manual edits are needed.
 
 ### Claude writer budget
 The owner (on Claude Max) approved Claude writer subagents, capped at **20 points of BOTH the Claude 5h and weekly limits**. The `codex-workers` plugin (0.2.2+) writes the band's Claude usage to `~/.claude/claude-usage.json`. `claude-budget.sh` keeps a ledger of what writers spent, in `~/.claude/claude-writer-ledger.json`.
@@ -45,7 +45,7 @@ The owner (on Claude Max) approved Claude writer subagents, capped at **20 point
 
 ### Gemini lane (second engine)
 The owner's Google AI Pro (a free year, trial-tier entitlement: Gemini 4 Hydrogen only) runs through Antigravity CLI `agy` (`~/.local/bin/agy`, signed in once in Terminal.app; the login needs a real TTY).
-- **Budget:** `scripts/gemini-usage.sh` gives the same output and STATUS rules as codex-usage.sh, read live from `agy /usage` (a 5h window plus a weekly window, no banked resets).
+- **Budget:** `scripts/gemini-usage.sh` gives the same output and STATUS rules as codex-usage.sh, from a shared `agy /usage` cache refreshed every 5 min (a 5h window plus a weekly window, no banked resets). Use `--live` to wait for a fresh query, as the runner does after each run.
 - **Run:** `scripts/gemini-run.sh <low|medium|high|xhigh> <read-only|workspace-write> <workdir> <brief>`, with the same records, events file, `.result` and pane as codex-run. Model `gemini-4-hydrogen-<effort>`.
 - **Sandbox:** `--sandbox` blocks writes outside the workdir. Shell commands are allowed per run. Gemini read-only only blocks file-edit tools, so it's weaker than Codex read-only. Never give it a workdir you must protect.
 - **Use it for:** overflow when Codex is THROTTLE/SQUEEZE/BLOCKED (queue `--engine auto`, or `--engine gemini`), cheap mechanical and doc work, and zh-CN translation second opinions. **GUI/computer use stays Codex-only** (owner, 2026-12-01).

@@ -1,63 +1,80 @@
 #!/bin/bash
-# Prints Codex rate-limit status from the newest session log that has it.
+# Prints Codex rate-limit status from the newer of the live cache and session logs.
 # Last line is machine-readable: STATUS=OK|THROTTLE|SQUEEZE|BLOCKED [UNTIL=..] [RESETS=n] [ADVICE=..] [REASON=..]
-# Banked resets come from the Codex app-server (account/rateLimits/read), cached in
-# $CODEX_RESETS_FILE (default ~/.claude/codex-resets.json) by codex-resets-refresh.sh.
-# A cache older than 10 min is refreshed in the background, so this script never waits on it.
 set -u
+script_dir=$(dirname "$0")
+source "$script_dir/usage-cache.sh"
 NOW=$(date +%s)
-# Newest *valid* snapshot across the newest 40 session files. A line still being written (partial
-# JSON) is skipped. So are other limit kinds: runs refused at the limit log limit_id "premium" with
-# null windows, sometimes as the only entries in their file. Only entries carrying both windows
-# (limit_id "codex" or absent) count, so a blocked account keeps showing its last real numbers.
+LIMITS_FILE=${CODEX_LIMITS_FILE:-$HOME/.claude/codex-limits.json}
+RESETS_FILE=${CODEX_RESETS_FILE:-$HOME/.claude/codex-resets.json}
+REFRESH=$script_dir/codex-resets-refresh.sh
+
+cached=$(codex_limits_cache "$LIMITS_FILE") || cached=
+lupd=0
+[ -n "$cached" ] && lupd=$(jq -r '.updated' <<<"$cached")
+rupd=$(codex_resets_updated "$RESETS_FILE")
+# Start before any UNKNOWN exit. The refresher checks the attempt gap again under its lock.
+if [ -x "$REFRESH" ] && { [ "$(( NOW - lupd ))" -ge 300 ] || [ "$(( NOW - rupd ))" -ge 300 ]; } \
+  && ! usage_attempt_recent "$RESETS_FILE" "$NOW"; then
+  usage_detach "$REFRESH" --background >/dev/null 2>&1
+fi
+
+# Newest *valid* snapshot across the newest 40 uncompressed session files. Skip
+# partial JSON lines and premium entries with null windows, including refused runs.
 valid_rl() {
-  grep '"rate_limits"' "$1" 2>/dev/null | tail -20 | jq -c '.. | objects | select(has("rate_limits")) | .rate_limits
-    | select(type == "object" and .primary != null and .secondary != null and ((.limit_id // "codex") == "codex"))' 2>/dev/null | tail -1
+  grep '"rate_limits"' "$1" 2>/dev/null | tail -20 | jq -Rc '
+    fromjson? | .. | objects | select(has("rate_limits")) | .rate_limits | '"$CODEX_VALID_LIMITS" 2>/dev/null | tail -1
 }
-f=""; rl=""; seen=""
-for c in $(ls -t $(find "$HOME/.codex/sessions" -name '*.jsonl' 2>/dev/null) 2>/dev/null | head -40); do
+session_files() {
+  local dir=$HOME/.codex/sessions
+  if stat -c %Y "$dir" >/dev/null 2>&1; then
+    find "$dir" -name '*.jsonl' -type f -exec stat -c '%Y %n' {} + 2>/dev/null
+  else
+    find "$dir" -name '*.jsonl' -type f -exec stat -f '%m %N' {} + 2>/dev/null
+  fi
+}
+f=""; rl=""; seen=""; snap=0
+while IFS= read -r entry; do
+  c=${entry#* }
   grep -q '"rate_limits"' "$c" || continue
   seen=$c
-  rl=$(valid_rl "$c"); [ -n "$rl" ] && { f=$c; break; }
-done
-[ -z "$seen" ] && { echo "No Codex usage snapshot found (run any codex task first)."; echo "STATUS=UNKNOWN"; exit 0; }
-[ -z "$f" ] && f=$seen   # only invalid entries: falls through to the unreadable check below
-snap=$(stat -f %m "$f")
+  rl=$(valid_rl "$c")
+  if [ -n "$rl" ]; then f=$c; snap=${entry%% *}; break; fi
+done < <(session_files | sort -nr | head -40)
+if [ -n "$cached" ] && { [ -z "$rl" ] || [ "$lupd" -gt "$snap" ]; }; then
+  rl=$cached; snap=$lupd; f=$LIMITS_FILE
+fi
+unreadable() { echo "Codex usage snapshot unreadable ($f)."; echo "STATUS=UNKNOWN REASON=unreadable_snapshot"; exit 0; }
+if [ -z "$rl" ]; then
+  [ -n "$seen" ] && { f=$seen; unreadable; }
+  echo "No Codex usage snapshot found (run any codex task first)."
+  echo "STATUS=UNKNOWN"
+  exit 0
+fi
 age=$(( (NOW - snap) / 60 ))
-fmt() { date -r "$1" '+%a %b %d %H:%M'; }
+fmt() { date -r "$1" '+%a %b %d %H:%M' 2>/dev/null || date -d "@$1" '+%a %b %d %H:%M'; }
 win() { # name json -> sets U (effective used %), R (reset epoch), E (elapsed % of window)
   local u r w; u=$(jq -r ".$1.used_percent // 0" <<<"$rl"); r=$(jq -r ".$1.resets_at // 0" <<<"$rl"); w=$(jq -r ".$1.window_minutes // 0" <<<"$rl")
   if [ "$r" -gt 0 ] && [ "$NOW" -ge "$r" ]; then u=0; r=$(( r + w*60 )); fi   # window already reset since snapshot
   U=${u%.*}; R=$r
   E=$(( w>0 ? (100 - (R-NOW)*100/(w*60)) : 0 )); [ $E -lt 0 ] && E=0
 }
-# Fail closed: a partial last line or malformed rate-limit data must give UNKNOWN (no launches),
-# never a status computed from empty numbers.
 isnum() { case ${1:-} in ''|*[!0-9]*) return 1;; esac; }
-unreadable() { echo "Codex usage snapshot unreadable ($f)."; echo "STATUS=UNKNOWN REASON=unreadable_snapshot"; exit 0; }
-jq -e '(.primary.used_percent|type=="number") and (.secondary.used_percent|type=="number")' <<<"${rl:-null}" >/dev/null 2>&1 || unreadable
 win primary;   PU=$U; PR=$R
 win secondary; WU=$U; WR=$R; WE=$E
 for v in "$PU" "$PR" "$WU" "$WR" "$WE"; do isnum "$v" || unreadable; done
 echo "Codex usage (snapshot ${age} min old)"
 echo "  5-hour window: ${PU}% used, resets $(fmt $PR)"
 echo "  Weekly window: ${WU}% used (${WE}% of week elapsed), resets $(fmt $WR)"
-RESETS_FILE=${CODEX_RESETS_FILE:-$HOME/.claude/codex-resets.json}
-REFRESH="$(dirname "$0")/codex-resets-refresh.sh"
-rupd=$(jq -r ".updated // 0" "$RESETS_FILE" 2>/dev/null || echo 0)
-case $rupd in ""|*[!0-9]*) rupd=0;; esac   # hand-written files may hold a date string
-if [ -x "$REFRESH" ] && [ $(( NOW - rupd )) -gt 600 ]; then
-  ( "$REFRESH" >/dev/null 2>&1 & ) 2>/dev/null
-fi
 RN=0; REXP=0
 if [ -f "$RESETS_FILE" ]; then
-  RN=$(jq -r ".available // 0" "$RESETS_FILE" 2>/dev/null || echo 0)
+  RN=$(jq -er ".available | select(type == \"number\" and . >= 0 and floor == .)" "$RESETS_FILE" 2>/dev/null) || RN=0
   rx=$(jq -r ".expires // empty" "$RESETS_FILE" 2>/dev/null)
-  [ -n "$rx" ] && REXP=$(date -j -f "%Y-%m-%d %H:%M:%S" "$rx 23:59:59" +%s 2>/dev/null || echo 0)
+  [ -n "$rx" ] && REXP=$(date -j -f "%Y-%m-%d %H:%M:%S" "$rx 23:59:59" +%s 2>/dev/null || date -d "$rx 23:59:59" +%s 2>/dev/null || echo 0)
   if [ "$REXP" -gt 0 ] && [ "$NOW" -gt "$REXP" ]; then RN=0; fi   # expired
 fi
 if [ "$RN" -gt 0 ]; then
-  echo "  Banked resets: $RN$( [ "$REXP" -gt 0 ] && echo " (expire $(date -r $REXP '+%a %b %d'))" ) - restore 5h + weekly; user redeems via Codex Usage settings or /usage"
+  echo "  Banked resets: $RN$( [ "$REXP" -gt 0 ] && echo " (expire $(date -r $REXP '+%a %b %d' 2>/dev/null || date -d "@$REXP" '+%a %b %d'))" ) - restore 5h + weekly; user redeems via Codex Usage settings or /usage"
 fi
 credits=$(jq -r 'if .credits.unlimited then "unlimited" elif .credits.has_credits then (.credits.balance|tostring) else empty end' <<<"$rl" 2>/dev/null)
 [ -n "$credits" ] && echo "  Credits: $credits"

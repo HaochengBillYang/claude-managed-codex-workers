@@ -190,7 +190,7 @@ prune_records
 
 echo "gemini exit=$rc  result=$BRIEF.result  log=$BRIEF.log"
 grep -iE 'rate.?limit|usage limit|quota' "$brief_path.log" | tail -3
-"$(dirname "$0")/gemini-usage.sh"
+"$(dirname "$0")/gemini-usage.sh" --live
 # A failed run must fail the exit code even when agy itself exited 0 (e.g. denied actions).
 if [ "$status" = done ]; then exit 0; fi
 [ "$rc" -ne 0 ] && exit "$rc"
