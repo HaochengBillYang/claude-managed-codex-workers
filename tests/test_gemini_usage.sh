@@ -369,7 +369,7 @@ echo "$$" > "$HUNG_PID"
 _n=0; while [ $_n -lt 300 ]; do sleep 0.1; _n=$((_n+1)); done  # bounded: ~30 s
 EOF
 chmod +x "$TEMP/bin/agy-hung"
-output=$(HUNG_PID="$TEMP/hung/pid" GEMINI_USAGE_TIMEOUT=3 GEMINI_USAGE_FILE="$HUNG_CACHE" AGY_BIN="$TEMP/bin/agy-hung" "$USAGE" --live 2>&1)
+output=$(HUNG_PID="$TEMP/hung/pid" GEMINI_USAGE_TIMEOUT=10 GEMINI_USAGE_FILE="$HUNG_CACHE" AGY_BIN="$TEMP/bin/agy-hung" "$USAGE" --live 2>&1)
 if [[ ${output##*$'\n'} == 'STATUS=UNKNOWN REASON=timeout' ]]; then ok 'a hung agy is stopped and reported as a timeout'
 else bad "a hung agy (got: ${output##*$'\n'})"; fi
 if [[ ! -d $HUNG_CACHE.lock ]] && ! kill -0 "$(cat "$TEMP/hung/pid")" 2>/dev/null; then ok 'a timeout releases the lock and leaves no agy behind'

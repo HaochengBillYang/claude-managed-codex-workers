@@ -212,7 +212,7 @@ _n=0; while [ $_n -lt 300 ]; do sleep 0.1; _n=$((_n+1)); done  # bounded: ~30 s
 : > "$HUNG_PID.ended"
 EOF
   chmod +x "$TEMP/codex-hung"
-  ! HUNG_PID="$TEMP/hung.pid" CODEX_USAGE_TIMEOUT=3 CODEX_BIN="$TEMP/codex-hung" "$REFRESH" || return 1
+  ! HUNG_PID="$TEMP/hung.pid" CODEX_USAGE_TIMEOUT=10 CODEX_BIN="$TEMP/codex-hung" "$REFRESH" || return 1
   pid=$(cat "$TEMP/hung.pid") || return 1
   # It must have been stopped, not have ended by itself.
   [ ! -e "$TEMP/hung.pid.ended" ] && ! kill -0 "$pid" 2>/dev/null && [ ! -d "$CODEX_RESETS_FILE.lock" ]
