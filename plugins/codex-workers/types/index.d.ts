@@ -8,7 +8,7 @@ export type RunRecord = {
   batch: string
   engine?: RunEngine
   effort?: 'low' | 'medium' | 'high'
-  /** Model id (e.g. gpt-6.2-sol, gemini-4-hydrogen-low, T4, T4x2, V5E1, CPU); absent in older records. */
+  /** Model id (e.g. gpt-6.3-astra, gemini-4-hydrogen-low, T4, T4x2, V5E1, CPU); absent in older records. */
   model?: string
   sandbox?: 'read-only' | 'workspace-write'
   pid: number

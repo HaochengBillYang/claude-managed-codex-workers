@@ -69,6 +69,6 @@ Done. Remaining manual steps (see setup.md for details):
      for "Codex Computer Use" when macOS asks.
   3. Check the model exists for your account:
        ~/.claude/skills/codex/scripts/codex-usage.sh
-     and edit `-m gpt-6.2-sol` in ~/.claude/skills/codex/scripts/codex-run.sh if needed.
+     and edit the default `gpt-6.3-astra` in ~/.claude/skills/codex/scripts/codex-run.sh if needed.
   4. Start a new Claude Code session; type /codex-workers to open the worker pane.
 EOF

@@ -1,9 +1,9 @@
 ---
 name: codex
-description: Delegate implementation work (coding, tests, refactors, boilerplate, GUI/computer-use, browser tasks) to GPT-6.2-Sol via the local Codex CLI while Claude keeps design, taste, scope and review. Use whenever a task has a well-defined, mechanical execution part, or needs GUI control Claude lacks. Also use to check Codex usage/limits.
+description: Delegate implementation work (coding, tests, refactors, boilerplate, GUI/computer-use, browser tasks) to GPT-6.3-Astra via the local Codex CLI while Claude keeps design, taste, scope and review. Use whenever a task has a well-defined, mechanical execution part, or needs GUI control Claude lacks. Also use to check Codex usage/limits.
 ---
 
-# Delegating to Codex (GPT-6.2-Sol)
+# Delegating to Codex (GPT-6.3-Astra)
 
 **Split of work.** Claude owns: scoping, architecture, design/UX/taste calls, writing the brief, reviewing output, accepting/rejecting. Codex owns: writing code to a spec, running/writing tests, mechanical refactors, migrations, scripts, GUI/computer-use, browser clicking. Never delegate a decision; delegate execution of a decision already made.
 
@@ -101,9 +101,18 @@ A third, text-only worker lane (`scripts/colab-llm.sh [--model TAG] [--think] [-
 
 ## 2. Pick effort
 
-- `low`: single-file or mechanical changes, writing tests for existing code, running test suites, renames, boilerplate, simple GUI steps.
-- `medium`: multi-file features, debugging with unclear cause, nontrivial GUI flows, anything that failed once at `low`.
-- Never higher for code; if medium fails twice, the task is under-specified, so re-scope it yourself. Exception, approved by the owner: long-form writing (book chapters) may use `high`, with `CODEX_MODEL` chosen per docs/WRITING-WORKFLOW.md in the writing repo.
+The worker is **GPT-6.3-Astra** at two efforts only (owner, 2026-12-19: "be very stingy!!!"):
+
+- **`low` is the default for everything:** features, tests, debugging, refactors, GUI steps. Split work that is too big for one `low` brief into several `low` briefs.
+- **`high` is the rare complex-problem solver.** Use it only when ALL of these hold:
+  1. The problem itself is hard (a root cause nobody can find, concurrency, a tricky algorithm), not merely large or important.
+  2. A `low` run with a good brief already failed on it, and re-scoping it yourself did not help.
+  3. Budget is `STATUS=OK`, and no other `high` run is active.
+
+  Give it only the hard core and send the rest to `low`. Tell the owner why you used it.
+- **Never `medium`, `xhigh`, `max` or `ultra`**, and never the Fast service tier (it uses more quota).
+- Do trivial edits yourself: a run costs more than a small edit.
+- Exception, approved by the owner: long-form writing (book chapters) may use `high`, with `CODEX_MODEL` chosen per docs/WRITING-WORKFLOW.md in the writing repo.
 
 ## 3. Pick sandbox
 
