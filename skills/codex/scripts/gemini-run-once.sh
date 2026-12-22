@@ -13,6 +13,7 @@ elif WINGET_AGY=$(ls "${LOCALAPPDATA:-$HOME/AppData/Local}"/Microsoft/WinGet/Pac
 else AGY=agy
 fi
 . "$(dirname "${BASH_SOURCE[0]}")/portable.sh"   # Windows: jq shim (no-op elsewhere)
+. "$(dirname "${BASH_SOURCE[0]}")/usage-cache.sh"
 JQ=$(command -v jq) || JQ=/usr/bin/jq
 RUNS_DIR=${CODEX_RUNS_DIR:-"$HOME/.claude/codex-runs"}
 BATCH=${CODEX_BATCH:-adhoc}
@@ -29,8 +30,8 @@ fi
 
 brief_path=$BRIEF
 workdir_path=$DIR
-case $brief_path in /*) ;; *) brief_path=$PWD/$brief_path;; esac
-case $workdir_path in /*) ;; *) workdir_path=$PWD/$workdir_path;; esac
+case $brief_path in /*|[A-Za-z]:[/\\]*) ;; *) brief_path=$PWD/$brief_path;; esac
+case $workdir_path in /*|[A-Za-z]:[/\\]*) ;; *) workdir_path=$PWD/$workdir_path;; esac
 name=${BRIEF##*/}
 name=${name%.md}
 
@@ -81,7 +82,7 @@ write_record() {
       events: ($brief + ".events.jsonl"),
       result: ($brief + ".result"),
       log: ($brief + ".log")
-    }' > "$record.tmp" && mv -f -- "$record.tmp" "$record"
+    }' > "$record.tmp" && usage_replace "$record.tmp" "$record"
 }
 
 write_final_record() {

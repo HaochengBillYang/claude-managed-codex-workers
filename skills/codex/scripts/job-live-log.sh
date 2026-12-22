@@ -35,7 +35,7 @@ job_live_log_open() {
 job_live_log_started() {
   exec 8>&-
   LIVE_LOG_STARTING=no
-  if [ "$LIVE_LOG_INTERRUPTED" = yes ]; then on_signal; fi
+  if [ "$LIVE_LOG_INTERRUPTED" = yes ]; then LIVE_LOG_INTERRUPTED=no; on_signal; fi
 }
 
 job_live_log_wait() {

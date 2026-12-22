@@ -224,6 +224,37 @@ live_relay_pids() {
   live_log_processes "$1/out/live.log.test-pids" "$1/out/live.log"
 }
 
+for started in colab_started job_live_log_started; do
+  (
+    . "$(dirname "$RUN")/colab-common.sh"
+    . "$(dirname "$RUN")/job-live-log.sh"
+    COLAB_INTERRUPTED=yes
+    LIVE_LOG_INTERRUPTED=yes
+    calls=0
+    on_signal() { calls=$((calls+1)); "$started"; }
+    "$started"
+    [ "$calls" -eq 1 ]
+  ) 2>/dev/null &
+  check_pid=$!
+  (sleep 3; kill -KILL "$check_pid" 2>/dev/null) &
+  timer=$!
+  if wait "$check_pid" 2>/dev/null; then ok "$started consumes one deferred signal"
+  else bad "$started consumes one deferred signal"; fi
+  kill "$timer" 2>/dev/null
+  wait "$timer" 2>/dev/null
+done
+
+if command -v cygpath >/dev/null 2>&1; then
+  d=$(setup_case remote_paths)
+  echo 'pass' > "$d/src/job.py"
+  COLAB_BIN="$STUB_COLAB" CODEX_RUNS_DIR="$d/runs" COLAB_LOG="$d/colab.log" \
+    NEW_COUNTER="$d/new.count" STUB_VM="$d/vm" STUB_MODE=crash_no_marker \
+    STUB_EXEC_SCRIPT="$d/driver.py" \
+    "$RUN" --pip /content/pkg "$d/src/job.py" /content/job/x >/dev/null 2>"$d/err"
+  expect 'remote script argument stays literal' "$(grep '^SCRIPT_ARGS =' "$d/driver.py")" 'SCRIPT_ARGS = ["/content/job/x"]'
+  expect 'remote pip path stays literal' "$(grep '^PIP_SPEC =' "$d/driver.py")" 'PIP_SPEC = "/content/pkg"'
+fi
+
 echo '== 1. Happy path: --in file + dir, args, $JOB_OUT -> --out, record done with model T4'
 d=$(setup_case happy)
 mkdir -p "$d/inputs/sub"

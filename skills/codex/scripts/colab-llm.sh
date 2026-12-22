@@ -158,7 +158,7 @@ write_record() {
       $status, $exit_code, $started_at, $ended_at,
       failure: (if $failure == "" then null else $failure end),
       $prompts, $answered, $out, $live_log
-    }' > "$record.tmp" && mv -f -- "$record.tmp" "$record"
+    }' > "$record.tmp" && usage_replace "$record.tmp" "$record"
 }
 
 write_final_record() {
@@ -220,7 +220,7 @@ write_record running null null
 prune_records
 
 # Generate the remote runner script. Config values are serialized safely via jq/literals.
-model_json=$("$JQ" -Rn --arg m "$MODEL" '$m') || exit 1
+model_json=$(MSYS2_ARG_CONV_EXCL='*' "$JQ" -Rn --arg m "$MODEL" '$m') || exit 1
 if [ "$THINK" = true ]; then
   think_py=True
 else

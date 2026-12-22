@@ -411,6 +411,16 @@ expect 'SIGTERM record status/failure/exit_code' \
   "$(jq -r '"\(.status) \(.failure) \(.exit_code)"' "$d/runs"/*.json)" 'killed killed 130'
 
 echo '== 8. --model/--think and COLAB_LLM_MODEL precedence reach the remote side'
+if command -v cygpath >/dev/null 2>&1; then
+  d=$(setup_case remote_model)
+  echo '{"id":"p1","prompt":"/content/job/x"}' > "$d/in.jsonl"
+  COLAB_BIN="$STUB_COLAB" CODEX_RUNS_DIR="$d/runs" COLAB_LOG="$d/colab.log" \
+    NEW_COUNTER="$d/new.count" NEW_FAIL_COUNT=0 STUB_VM="$d/vm" STUB_MODE=ok \
+    STUB_EXEC_SCRIPT="$d/remote.py" STUB_EXEC_TIMEOUT="$d/exec.timeout" \
+    "$RUN" --model /content/model "$d/in.jsonl" "$d/out.jsonl" >/dev/null 2>"$d/err"
+  expect 'remote model stays literal' "$(grep '^MODEL =' "$d/remote.py")" 'MODEL = "/content/model"'
+fi
+
 d=$(setup_case envmodel)
 printf '{"id":"p1","prompt":"hi"}\n' > "$d/in.jsonl"
 COLAB_BIN="$STUB_COLAB" CODEX_RUNS_DIR="$d/runs" COLAB_LOG="$d/colab.log" \

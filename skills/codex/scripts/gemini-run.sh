@@ -12,7 +12,7 @@ RUNS_DIR=${CODEX_RUNS_DIR:-"$HOME/.claude/codex-runs"}
 JQ=$(command -v jq) || JQ=/usr/bin/jq
 [ $# -eq 4 ] || { echo "usage: gemini-run.sh <effort> <sandbox> <workdir> <brief-file>" >&2; exit 2; }
 brief=$4
-case $brief in /*) brief_path=$brief ;; *) brief_path=$PWD/$brief ;; esac
+case $brief in /*|[A-Za-z]:[/\\]*) brief_path=$brief ;; *) brief_path=$PWD/$brief ;; esac
 
 # A signal ends the whole worker: forward it to the running attempt, wait, and never retry.
 child=

@@ -56,6 +56,38 @@ run_case() { # name stub -> prints "status failure"
 expect() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (got '$2', want '$3')"; fi; }
 
 echo '== codex-run.sh classification and watchdog'
+if command -v cygpath >/dev/null 2>&1; then
+  native_python=
+  for py in python python3; do
+    if "$py" -c 'import sys; sys.exit(sys.platform != "win32")' 2>/dev/null; then native_python=$py; break; fi
+  done
+  if [ -n "$native_python" ]; then
+    cat > "$TEMP/hold.py" <<'PYTHON'
+import pathlib, sys, time
+with open(sys.argv[1], "rb"):
+    pathlib.Path(sys.argv[2]).touch()
+    time.sleep(0.9)
+PYTHON
+    stub reader '
+for ((i=0; i<50; i++)); do
+  for record in "$CODEX_RUNS_DIR"/*.json; do
+    [ -f "$record" ] || continue
+    "$PYTHON" "$HOME/../hold.py" "$record" "$HOME/locked" >/dev/null 2>&1 &
+    for ((j=0; j<50; j++)); do
+      [ ! -f "$HOME/locked" ] || exit 0
+      sleep 0.05
+    done
+    exit 1
+  done
+  sleep 0.05
+done
+exit 1'
+    if PYTHON="$native_python" run_stub locked reader >/dev/null 2>&1 &&
+       [ -f "$HOME/locked" ] && jq -e '.status == "done"' "$TEMP/runs-locked"/*.json >/dev/null; then
+      ok 'final record replaces a running record held by native Python'
+    else bad 'final record replaces a running record held by native Python'; fi
+  else echo '  SKIP open record (no native Python)'; fi
+fi
 expect 'success is done with no failure'                "$(run_case a ok)"       'done null'
 start=$(date +%s); got=$(run_case b hang); took=$(( $(date +%s) - start ))
 expect 'a silent worker is stopped as stalled'           "$got"                   'failed stalled'

@@ -291,10 +291,10 @@ n=$(( $(cat "$COUNTER" 2>/dev/null || echo 0) + 1 )); echo $n > "$COUNTER"
 if [ $n -eq 1 ]; then echo "Error: authentication interrupted." >&2; echo "error: authentication failed or timed out" >&2; exit 1; fi
 echo "{\"event\":\"result\",\"result\":{\"conversation_id\":\"a2\",\"status\":\"SUCCESS\",\"response\":\"ok\\n\"}}"; exit 0'
 stub plainfail 'echo "{\"event\":\"result\",\"result\":{\"conversation_id\":\"p1\",\"status\":\"ERROR\",\"response\":\"\"}}"; echo "boom" >&2; exit 1'
-retry_case() { # name stub -> sets rc; prints "<records> <last status> <attempt1 kept?>"
+retry_case() { # name stub [workdir] -> sets rc; prints "<records> <last status> <attempt1 kept?>"
   printf '# brief\n' > "$TEMP/$1.md"
   GEMINI_RETRY=1 COUNTER="$TEMP/$1.count" AGY_BIN="$TEMP/bin/$2" CODEX_RUNS_DIR="$TEMP/runs-$1" \
-    CODEX_IDLE_TIMEOUT=2 CODEX_WATCHDOG_INTERVAL=1 "$RUN" low read-only "$TEMP" "$TEMP/$1.md" >/dev/null 2>&1
+    CODEX_IDLE_TIMEOUT=2 CODEX_WATCHDOG_INTERVAL=1 "$RUN" low read-only "${3:-$TEMP}" "${3:-$TEMP}/$1.md" >/dev/null 2>&1
   echo $? > "$TEMP/$1.rc"
   n=$(ls "$TEMP/runs-$1"/*.json | wc -l | tr -d ' ')
   last=$(jq -rs 'sort_by(.started_at, .id) | last | "\(.status)"' "$TEMP/runs-$1"/*.json)
@@ -304,6 +304,13 @@ retry_case() { # name stub -> sets rc; prints "<records> <last status> <attempt1
 expect 'a stalled attempt is retried once and the retry succeeds' "$(retry_case rh hangonce)" '2 done yes'
 expect 'a retried success exits 0' "$(cat "$TEMP/rh.rc")" 0
 expect 'an auth failure is retried once and the retry succeeds' "$(retry_case ra authonce)" '2 done yes'
+if command -v cygpath >/dev/null 2>&1; then
+  win=$(cygpath -m "$TEMP")
+  expect 'drive paths support Gemini auth retry and event redirection' "$(retry_case drive authonce "$win" | tr -d '\r')" '2 done yes'
+  if jq -es --arg w "$win" 'all(.[]; .workdir == $w and .brief == ($w + "/drive.md"))' "$TEMP/runs-drive"/*.json >/dev/null; then
+    ok 'drive paths survive in Gemini records'
+  else bad 'drive paths survive in Gemini records'; fi
+fi
 expect 'a plain error is not retried' "$(retry_case rp plainfail)" '1 failed no'
 if [ "$(cat "$TEMP/rp.rc")" -ne 0 ]; then ok 'a non-retried failure still exits nonzero'; else bad 'a non-retried failure still exits nonzero'; fi
 

@@ -91,6 +91,12 @@ check 'THROTTLE at 70% even when weekly usage is on pace' \
   'STATUS=THROTTLE REASON=5h=70%,weekly_ahead_of_pace_by=0pts' 70 25
 check 'THROTTLE when weekly usage is ahead of pace and no resets are banked' \
   'STATUS=THROTTLE REASON=5h=69%,weekly_ahead_of_pace_by=16pts' 69 41
+fixture 69 41 2
+printf '{"available":3}\n' >> "$RESETS"
+output=$("$USAGE" 2>&1)
+if [[ $output != *'integer expression expected'* && ${output##*$'\n'} == 'STATUS=THROTTLE REASON=5h=69%,weekly_ahead_of_pace_by=16pts' ]]; then
+  ok 'two reset documents cannot suppress throttling'
+else bad "two reset documents (got: $output)"; fi
 check 'Banked resets suppress pace-only throttle' 'STATUS=OK RESETS=2' 69 41 2
 check 'SQUEEZE at 90% with weekly usage below 95%' \
   "STATUS=SQUEEZE UNTIL=$PRIMARY_RESET REASON=5h=90%" 90 94

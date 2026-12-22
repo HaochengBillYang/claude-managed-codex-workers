@@ -83,8 +83,9 @@ echo "  5-hour window: ${PU}% used, resets $(fmt $PR)"
 echo "  Weekly window: ${WU}% used (${WE}% of week elapsed), resets $(fmt $WR)"
 RN=0; REXP=0
 if [ -f "$RESETS_FILE" ]; then
-  RN=$(jq -er ".available | select(type == \"number\" and . >= 0 and floor == .)" "$RESETS_FILE" 2>/dev/null) || RN=0
-  rx=$(jq -r ".expires // empty" "$RESETS_FILE" 2>/dev/null)
+  RN=$(jq -ser "select(length == 1) | .[0].available | select(type == \"number\" and . >= 0 and floor == .)" "$RESETS_FILE" 2>/dev/null) || RN=0
+  case $RN in ''|*[!0-9]*) RN=0;; esac
+  rx=$(jq -sr "select(length == 1) | .[0].expires // empty" "$RESETS_FILE" 2>/dev/null)
   [ -n "$rx" ] && REXP=$(day_end_epoch "$rx")
   if [ "$REXP" -gt 0 ] && [ "$NOW" -gt "$REXP" ]; then RN=0; fi   # expired
 fi

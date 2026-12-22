@@ -124,6 +124,15 @@ check 'plain list uses the same ordering' \
 check 'add rejects a missing brief' rejects "$QUEUE" add low read-only "$WORK/work dir" "$WORK/missing.md"
 check 'add rejects a missing workdir' rejects "$QUEUE" add low read-only "$WORK/missing" "$WORK/newer.md"
 check 'invalid adds create no entries' equal "$("$QUEUE" list --json | jq 'length')" 3
+if command -v cygpath >/dev/null 2>&1; then
+  printf '# brief\n' > "$WORK/drive.md"
+  drive=$("$QUEUE" add low read-only "$(native "$WORK/work dir")" "$(native "$WORK/drive.md")") || exit 1
+  check 'add keeps drive-letter paths as given' jq -e \
+    --arg brief "$(native "$WORK/drive.md")" --arg workdir "$(native "$WORK/work dir")" \
+    '.brief == $brief and .workdir == $workdir' "$CODEX_QUEUE_DIR/$drive.json"
+  check 'a drive-letter brief counts as a duplicate of the same /c/ path' \
+    rejects "$QUEUE" add low read-only "$WORK/work dir" "$WORK/drive.md"
+fi
 
 echo '== Drain limits and status'
 fixture ok

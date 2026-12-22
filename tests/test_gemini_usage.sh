@@ -148,11 +148,17 @@ printf '%s|%s\n' "\${MSYS_NO_PATHCONV:-}" "\$*" >> "$CALLS"
 reply='{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.6,"reset_time":"$WEEKLY_ISO"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.5,"reset_time":"$PRIMARY_ISO"}]}]}}}'
 if [ "\$1" = usage ]; then
   case \$USAGE_MODE in
+    signin) echo "Please sign in" ;;
+    jsonlogin) echo '{"status":"SUCCESS","message":"sign in","command":{"data":{}}}' ;;
+    jsonerror) echo '{"status":"ERROR","message":"sign in"}'; exit 1 ;;
+    slow) sleep 3; echo help ;;
     nogroups) echo '{"status":"SUCCESS","command":{"name":"usage","data":{}}}' ;;
     unknown)  echo "unknown command: usage" >&2; exit 2 ;;
     help)     echo "Usage: agy [options] [prompt]" ;;
   esac
-elif [ "\$1" = --print ] && [ "\$2" = /usage ]; then echo "\$reply"
+elif [ "\$1" = --print ] && [ "\$2" = /usage ]; then
+  [ "\$USAGE_MODE" != slow ] || sleep 3
+  echo "\$reply"
 else echo '{"status":"SUCCESS","response":"answered as a prompt"}'
 fi
 EOF
@@ -167,7 +173,21 @@ else
   bad "usage reply without buckets (got: ${output##*$'\n'}; calls: $(calls))"
 fi
 
-for mode in unknown help; do
+for mode in signin jsonlogin slow; do
+  : > "$CALLS"
+  expected='|usage --json;'
+  case $mode in
+    signin) reason=not_signed_in ;;
+    jsonlogin) reason=unreadable_usage ;;
+    slow) reason=timeout; expected='|usage --json;1|--print /usage --output-format json;' ;;
+  esac
+  output=$(GEMINI_USAGE_TIMEOUT=5 USAGE_MODE=$mode AGY_BIN="$STUB_AGY" "$USAGE" --live 2>&1)
+  if [[ ${output##*$'\n'} == "STATUS=UNKNOWN REASON=$reason" && $(calls) == "$expected" ]]; then
+    ok "$mode reports $reason with expected calls"
+  else bad "$mode (got: $output; calls: $(calls))"; fi
+done
+
+for mode in unknown help jsonerror; do
   : > "$CALLS"
   output=$(USAGE_MODE=$mode AGY_BIN="$STUB_AGY" "$USAGE" --live 2>&1)
   if [[ ${output##*$'\n'} == STATUS=OK* && $(calls) == '|usage --json;1|--print /usage --output-format json;' ]]; then

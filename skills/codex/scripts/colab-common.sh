@@ -2,6 +2,7 @@
 # Shared Colab CLI plumbing sourced by colab-llm.sh and colab-gpu.sh.
 # bash 3.2 compatible; works with BSD and GNU tools.
 . "$(dirname "${BASH_SOURCE[0]}")/portable.sh"   # Windows: jq shim (no-op elsewhere)
+. "$(dirname "${BASH_SOURCE[0]}")/usage-cache.sh"
 
 COLAB_CHILD_PID=
 COLAB_WATCHDOG_PID=
@@ -81,7 +82,7 @@ colab_wait_child() {
 # Act on signals deferred while publishing the CLI and watchdog PIDs.
 colab_started() {
   COLAB_STARTING=no
-  if [ "$COLAB_INTERRUPTED" = yes ]; then on_signal; fi
+  if [ "$COLAB_INTERRUPTED" = yes ]; then COLAB_INTERRUPTED=no; on_signal; fi
 }
 
 colab_watchdog_cancel() {

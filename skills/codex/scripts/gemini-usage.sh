@@ -131,10 +131,13 @@ find_agy() {
 ask_agy() {
   PATH="$script_dir/no-browser:$PATH" usage_limited "${GEMINI_USAGE_TIMEOUT:-60}" "$agy" "$@" 2>&1 </dev/null
 }
-login_problem() { printf '%s\n' "$1" | grep -qiE 'sign in|log in|authentication (required|failed|interrupted)'; }
+login_problem() {
+  printf '%s\n' "$1" | grep -qiE 'sign in|log in|authentication (required|failed|interrupted)' &&
+    ! "$JQ" -se 'length == 1' <<<"$1" >/dev/null 2>&1
+}
 
 query() {
-  local agy out rc candidate
+  local agy out rc candidate remaining deadline=$((SECONDS + ${GEMINI_USAGE_TIMEOUT:-60}))
   find_agy
 
   # Newer agy (Windows 1.5.x) has a `usage` subcommand; older builds took the /usage slash command.
@@ -146,12 +149,15 @@ query() {
   rc=$?
   if [ "$rc" -eq 0 ]; then
     "$JQ" -e 'type == "object" and has("status")' <<<"$out" >/dev/null 2>&1 || rc=1
-  elif [ "$rc" -ne 124 ] && login_problem "$out"; then
+  fi
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && login_problem "$out"; then
     rc=125
   fi
   case $rc in
     0|124|125) ;;
-    *) out=$(MSYS_NO_PATHCONV=1 ask_agy --print "/usage" --output-format json); rc=$? ;;
+    *) remaining=$((deadline - SECONDS))
+       [ "$remaining" -ge 1 ] || remaining=1
+       out=$(GEMINI_USAGE_TIMEOUT=$remaining MSYS_NO_PATHCONV=1 ask_agy --print "/usage" --output-format json); rc=$? ;;
   esac
   if [ "$rc" -eq 124 ]; then
     reason=timeout; message="Gemini usage unavailable (agy did not answer in time)."

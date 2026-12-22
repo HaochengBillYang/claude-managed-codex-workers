@@ -104,8 +104,8 @@ add_entry() {
   done
   [[ -d $workdir ]] || fail "workdir is not a directory: $workdir"
   [[ -f $brief ]] || fail "brief is not a file: $brief"
-  case $workdir in /*) ;; *) workdir=$PWD/$workdir ;; esac
-  case $brief in /*) ;; *) brief=$PWD/$brief ;; esac
+  case $workdir in /*|[A-Za-z]:[/\\]*) ;; *) workdir=$PWD/$workdir ;; esac
+  case $brief in /*|[A-Za-z]:[/\\]*) ;; *) brief=$PWD/$brief ;; esac
   name=${brief##*/}
   name=${name%.md}
 

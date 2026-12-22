@@ -186,7 +186,7 @@ write_record() {
       $status, $exit_code, $started_at, $ended_at,
       failure: (if $failure == "" then null else $failure end),
       $out, $live_log
-    }' > "$record.tmp" && mv -f -- "$record.tmp" "$record"
+    }' > "$record.tmp" && usage_replace "$record.tmp" "$record"
 }
 
 write_final_record() {
@@ -270,13 +270,13 @@ if [ ${#IN_PATHS[@]} -gt 0 ]; then
 fi
 
 # Generate the remote Python driver.
-script_name_json=$("$JQ" -Rn --arg s "$script_base" '$s') || exit 1
+script_name_json=$(MSYS2_ARG_CONV_EXCL='*' "$JQ" -Rn --arg s "$script_base" '$s') || exit 1
 if [ ${#script_args[@]} -eq 0 ]; then
   args_json='[]'
 else
-  args_json=$("$JQ" -cn '$ARGS.positional' --args -- "${script_args[@]}") || exit 1
+  args_json=$(MSYS2_ARG_CONV_EXCL='*' "$JQ" -cn '$ARGS.positional' --args -- "${script_args[@]}") || exit 1
 fi
-pip_json=$("$JQ" -Rn --arg p "$PIP_ARG" '$p') || exit 1
+pip_json=$(MSYS2_ARG_CONV_EXCL='*' "$JQ" -Rn --arg p "$PIP_ARG" '$p') || exit 1
 
 driver_py="$work_tmp/driver.py"
 cat > "$driver_py" <<EOF

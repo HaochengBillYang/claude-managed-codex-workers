@@ -1,6 +1,7 @@
 #!/bin/bash
 # Usage: codex-run.sh <low|medium|high> <read-only|workspace-write> <workdir> <brief-file> (model: $CODEX_MODEL, default gpt-6.3-astra)
 set -u
+. "$(dirname "${BASH_SOURCE[0]}")/usage-cache.sh"
 
 # Works on macOS and on Windows under Git Bash (MSYS).
 APP_CODEX=/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex
@@ -70,7 +71,7 @@ write_record() {
       events: ($brief + ".events.jsonl"),
       result: ($brief + ".result"),
       log: ($brief + ".log")
-    }' > "$record.tmp" && mv -f -- "$record.tmp" "$record" || {
+    }' > "$record.tmp" && usage_replace "$record.tmp" "$record" || {
       printf 'codex-run: failed to write run record %s\n' "$record" >&2
       return 1
     }
