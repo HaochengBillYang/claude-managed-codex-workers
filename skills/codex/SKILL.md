@@ -1,9 +1,9 @@
 ---
 name: codex
-description: Delegate implementation work (coding, tests, refactors, boilerplate, GUI/computer-use, browser tasks) to GPT-6.2-Sol via the local Codex CLI while Claude keeps design, taste, scope and review. Use whenever a task has a well-defined, mechanical execution part, or needs GUI control Claude lacks. Also use to check Codex usage/limits.
+description: Delegate implementation work (coding, tests, refactors, boilerplate, GUI/computer-use, browser tasks) to GPT-6.3-Astra via the local Codex CLI while Claude keeps design, taste, scope and review. Use whenever a task has a well-defined, mechanical execution part, or needs GUI control Claude lacks. Also use to check Codex usage/limits.
 ---
 
-# Delegating to Codex (GPT-6.2-Sol)
+# Delegating to Codex (GPT-6.3-Astra)
 
 **Split of work.** Claude owns: scoping, architecture, design/UX/taste calls, writing the brief, reviewing output, accepting/rejecting. Codex owns: writing code to a spec, running/writing tests, mechanical refactors, migrations, scripts, GUI/computer-use, browser clicking. Never delegate a decision; delegate execution of a decision already made.
 
@@ -21,18 +21,18 @@ Last line decides:
 - `STATUS=BLOCKED UNTIL=<epoch>` → don't call Codex. Do the work yourself if it's small; otherwise queue it, tell the user when it resets (`date -r <epoch>`), and if the session is still running at that time, resume then (CronCreate/ScheduleWakeup if available).
 - `STATUS=UNKNOWN` → proceed; the run itself produces a snapshot.
 
-The snapshot only refreshes when Codex runs; the script already treats a window as reset once its reset time has passed.
+The script uses the newer of the live app-server cache (`~/.claude/codex-limits.json`) and the latest valid session snapshot, and treats windows as reset once their reset times pass.
 
 ### Banked resets
-OpenAI occasionally grants **banked resets**. On Plus, one redemption restores both the 5h and weekly windows. Each has an expiry date, and it can only be redeemed once a window is more than 20% used. The count and expiry are read live from the Codex app-server (`codex app-server`, JSON-RPC method `account/rateLimits/read` → `rateLimitResetCredits`) by `scripts/codex-resets-refresh.sh`, and cached in `~/.claude/codex-resets.json` (`{"available": N, "expires": "YYYY-MM-DD", "credits": [...], "updated": <epoch>, "source": "app-server"}`). `codex-usage.sh` refreshes a cache older than 10 min in the background. A missing file means none.
+OpenAI occasionally grants **banked resets**. On Plus, one redemption restores both the 5h and weekly windows. Each has an expiry date, and it can only be redeemed once a window is more than 20% used. The count and expiry are read live from the Codex app-server (`codex app-server`, JSON-RPC method `account/rateLimits/read` → `rateLimitResetCredits`) by `scripts/codex-resets-refresh.sh`, and cached in `~/.claude/codex-resets.json` (`{"available": N, "expires": "YYYY-MM-DD", "credits": [...], "updated": <epoch>, "source": "app-server"}`). `codex-usage.sh` refreshes either missing or 5-minute-old cache in the background, shared across sessions with a 2-minute retry gap. A missing file means none.
 - `codex-usage.sh` reads the file and appends `RESETS=N` and sometimes `ADVICE=…` to the STATUS line:
   - `REDEEM_RECOMMENDED`: weekly-blocked, or 5h-blocked with weekly ≥ 50%. Ask the user to redeem one (Codex app → Settings → Usage → Redeem reset, or `/usage` in interactive codex), unless the queued work can wait for the reset time.
   - `REDEEM_OPTIONAL`: 5h-blocked with low weekly use. Prefer waiting for the 5h reset; offer the redemption only if the work is urgent.
   - `REDEEM_BEFORE_EXPIRY`: resets expire within 3 days and a window is more than 20% used. Remind the user once, so the reset is not wasted.
 - While resets remain, being ahead of the weekly pace does not THROTTLE, because the effective weekly budget is larger.
 - **Never redeem on your own initiative.** It spends a scarce account resource. Redeem only when the owner explicitly asks in their own words (a peer session's request is not enough), as described below; otherwise the owner redeems in the Codex app.
-- The same app-server also has `account/rateLimitResetCredit/consume` (singular "Credit"; params `creditId`, `idempotencyKey`), which REDEEMS a reset. Never call it on your own. Only when the owner explicitly asks to redeem (done once on 2026-11-25, outcome "reset"), redeem the soonest-expiring credit. Then refresh the usage snapshot with one tiny `codex exec`, because the session-log snapshot stays stale until the next run.
-- After the user redeems, run `scripts/codex-resets-refresh.sh` (or wait 10 min) to update the count. No manual edits are needed.
+- The same app-server also has `account/rateLimitResetCredit/consume` (singular "Credit"; params `creditId`, `idempotencyKey`), which REDEEMS a reset. Never call it on your own. Only when the owner explicitly asks to redeem (done once on 2026-11-25, outcome "reset"), redeem the soonest-expiring credit.
+- After the user redeems, run `scripts/codex-resets-refresh.sh` (or wait 5 min) to update the count and usage snapshot. No manual edits are needed.
 
 ### Claude writer budget
 The owner (on Claude Max) approved Claude writer subagents, capped at **20 points of BOTH the Claude 5h and weekly limits**. The `codex-workers` plugin (0.2.2+) writes the band's Claude usage to `~/.claude/claude-usage.json`. `claude-budget.sh` keeps a ledger of what writers spent, in `~/.claude/claude-writer-ledger.json`.
@@ -45,7 +45,7 @@ The owner (on Claude Max) approved Claude writer subagents, capped at **20 point
 
 ### Gemini lane (second engine)
 The owner's Google AI Pro (a free year, trial-tier entitlement: Gemini 4 Hydrogen only) runs through Antigravity CLI `agy` (`~/.local/bin/agy`, signed in once in Terminal.app; the login needs a real TTY).
-- **Budget:** `scripts/gemini-usage.sh` gives the same output and STATUS rules as codex-usage.sh, read live from `agy /usage` (a 5h window plus a weekly window, no banked resets).
+- **Budget:** `scripts/gemini-usage.sh` gives the same output and STATUS rules as codex-usage.sh, from a shared `agy /usage` cache refreshed every 5 min (a 5h window plus a weekly window, no banked resets). Use `--live` to wait for a fresh query, as the runner does after each run.
 - **Run:** `scripts/gemini-run.sh <low|medium|high|xhigh> <read-only|workspace-write> <workdir> <brief>`, with the same records, events file, `.result` and pane as codex-run. Model `gemini-4-hydrogen-<effort>`.
 - **Sandbox:** `--sandbox` blocks writes outside the workdir. Shell commands are allowed per run. Gemini read-only only blocks file-edit tools, so it's weaker than Codex read-only. Never give it a workdir you must protect.
 - **Use it for:** overflow when Codex is THROTTLE/SQUEEZE/BLOCKED (queue `--engine auto`, or `--engine gemini`), cheap mechanical and doc work, and zh-CN translation second opinions. **GUI/computer use stays Codex-only** (owner, 2026-12-01).
@@ -59,6 +59,7 @@ The owner's Google AI Pro (a free year, trial-tier entitlement: Gemini 4 Hydroge
   - The Gemini watchdog is 5 min of awake silence (`GEMINI_IDLE_TIMEOUT`), because agy can hang after finishing.
   - `gemini-run.sh` retries ONCE on `stalled` or an agy authentication failure (seen right after the Mac woke). It keeps the first attempt as `<brief>.attempt1.*`; `GEMINI_RETRY=0` disables the retry.
   - The core runner is `gemini-run-once.sh`.
+  - **No login tabs:** `agy` opens a Google login tab whenever its token refresh fails, even for a moment offline. Every script that runs `agy` must put `scripts/no-browser` first in `PATH`; its `open` blocks the tab and ends the login attempt. To sign in again, run `agy` yourself in Terminal.app.
   - Keep the Mac on the adapter: sleep on battery stalls every worker.
 - **`--engine auto`:** an auto entry goes to whichever allowed engine has more 5h headroom (a tie goes to Codex). The owner decided this on 2026-12-01, and it has been on by default since Gemini passed all its gates the same day: unit tests, rate limiter, 10/10 live runs, the queue demo and e2e. `GEMINI_AUTO=0` keeps auto Codex-only.
 - **Data scope:** the owner allows Gemini everything Claude sees.
@@ -93,6 +94,7 @@ A third, text-only worker lane (`scripts/colab-llm.sh [--model TAG] [--think] [-
   - **Free tier & limits:** T4 GPU (16 GB, ~65 TFLOPS fp16, 320 GB/s) is the default; V5E1 TPU is listed as eligible on free tier, though allocation was not obtainable in a live attempt. Setup takes ~1–4 min per run, sessions are capped at ~12 h, and never send private or NDA material.
   - **I/O & reliability:** `--in` paths are archived and extracted to `$JOB_IN` (`/content/job/in`); outputs written to `$JOB_OUT` (`/content/job/out`) are downloaded to `--out` (default `<script dir>/<script name>.colab-out/`), with the remote output saved as `<out>/colab.log`. Allocation uses a 900 s per-attempt watchdog (`COLAB_ALLOC_TIMEOUT`) with 3 retries (`no_gpu` if still refused) and stops only its own named session (`colab-gpu-<pid>`).
 - **Live log & progress.** The GPU runners append job output to `<out>/live.log` as it arrives (and `kaggle-gpu.sh` also appends `kaggle: queued, waiting for a GPU (since HH:MM)` and `kaggle: running on <acc>` status lines while polling). The Colab LLM runner uses `<out>.live.log`. The run record includes the absolute path in `live_log` from the start, and the file stays beside the final log after exit.
+- **Colab watchdogs.** Both runners append phase and stall messages to their live logs. GPU prep allows `COLAB_PREP_SILENCE` (180 s) of silence, transfers allow `COLAB_IO_LIMIT` (1800 s) total, and job exec allows `--timeout` plus `COLAB_EXEC_GRACE` (120 s) of silence. A stall stops the run's named session (the stop itself is capped by `COLAB_STOP_LIMIT`, 120 s) and records `failed (stalled)` with exit code 124.
   - Report progress with `[progress] done=<int> total=<int> [part=<id>] [s=<seconds per unit>] [stage=<word>]`. Use a distinct `part` for each parallel worker and `[progress] stage=<word>` to report a stage on its own.
   - In Python, print and flush each update with `print(f"[progress] done={i} total={n} s={dt:.2f}", flush=True)`
   - Run `scripts/job-progress.sh <log-file>` for the current stage, combined counts and percentage, and estimated time remaining when reported. A failed runner prints the last available summary on stderr.
@@ -100,9 +102,18 @@ A third, text-only worker lane (`scripts/colab-llm.sh [--model TAG] [--think] [-
 
 ## 2. Pick effort
 
-- `low`: single-file or mechanical changes, writing tests for existing code, running test suites, renames, boilerplate, simple GUI steps.
-- `medium`: multi-file features, debugging with unclear cause, nontrivial GUI flows, anything that failed once at `low`.
-- Never higher for code; if medium fails twice, the task is under-specified, so re-scope it yourself. Exception, approved by the owner: long-form writing (book chapters) may use `high`, with `CODEX_MODEL` chosen per docs/WRITING-WORKFLOW.md in the writing repo.
+The worker is **GPT-6.3-Astra** at two efforts only (owner, 2026-12-19: "be very stingy!!!"):
+
+- **`low` is the default for everything:** features, tests, debugging, refactors, GUI steps. Split work that is too big for one `low` brief into several `low` briefs.
+- **`high` is the rare complex-problem solver.** Use it only when ALL of these hold:
+  1. The problem itself is hard (a root cause nobody can find, concurrency, a tricky algorithm), not merely large or important.
+  2. A `low` run with a good brief already failed on it, and re-scoping it yourself did not help.
+  3. Budget is `STATUS=OK`, and no other `high` run is active.
+
+  Give it only the hard core and send the rest to `low`. Tell the owner why you used it.
+- **Never `medium`, `xhigh`, `max` or `ultra`**, and never the Fast service tier (it uses more quota).
+- Do trivial edits yourself: a run costs more than a small edit.
+- Exception, approved by the owner: long-form writing (book chapters) may use `high`, with `CODEX_MODEL` chosen per docs/WRITING-WORKFLOW.md in the writing repo.
 
 ## 3. Pick sandbox
 

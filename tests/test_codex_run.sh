@@ -11,7 +11,11 @@ bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 
 # Isolate the trailing usage report from real Codex data.
 export HOME="$TEMP/home"
-mkdir -p "$TEMP/bin" "$HOME"
+unset CODEX_RESETS_FILE CODEX_LIMITS_FILE
+export CODEX_RESETS_WAIT=0
+mkdir -p "$TEMP/bin" "$HOME/.claude"
+# The wrapper's trailing usage poll is independent of these runner tests.
+printf '%s\n' "$(( $(date +%s) + 5000 ))" > "$HOME/.claude/codex-resets.json.attempt"
 stub() { printf '#!/bin/bash\ncat >/dev/null\n%s\n' "$2" > "$TEMP/bin/$1"; chmod +x "$TEMP/bin/$1"; }
 stub ok      'echo "{\"type\":\"thread.started\"}"; exit 0'
 stub hang    'echo "{\"type\":\"thread.started\"}"; sleep 30; exit 0'

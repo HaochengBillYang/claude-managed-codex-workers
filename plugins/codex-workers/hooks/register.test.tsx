@@ -407,6 +407,7 @@ test('high-effort records show their model compactly; records without a model st
   expect(oldRow).not.toMatch(/·\s*·/)
 
   expect(shortModel('gpt-6.2-sol')).toBe('sol')
+  expect(shortModel('gpt-6.3-astra')).toBe('astra')
   expect(shortModel('gpt-6.2-')).toBe('gpt-6.2-')
   expect(shortModel('gemini-4-hydrogen-low')).toBe('hyd-low')
   expect(shortModel('gemini-4-hydrogen-medium')).toBe('hyd-medium')

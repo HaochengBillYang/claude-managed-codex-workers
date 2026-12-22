@@ -1,3 +1,6 @@
 # Shell scripts must keep LF endings, even in Windows clones with core.autocrlf=true,
 # or Git Bash fails on the stray carriage returns.
 *.sh text eol=lf
+# No .sh extension, but still a shell script.
+skills/codex/scripts/no-browser/open text eol=lf
+*.bat text eol=crlf

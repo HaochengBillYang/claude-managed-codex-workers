@@ -90,7 +90,7 @@ if [ -z "$AGY" ]; then
 fi
 if [ $GEMINI = yes ] && [ -x "$AGY" ]; then
   echo "== 4b. Gemini lane (agy)"
-  gstatus=$("$SCRIPTS/gemini-usage.sh" 2>&1 | tail -1)
+  gstatus=$("$SCRIPTS/gemini-usage.sh" --live 2>&1 | tail -1)
   check "gemini usage script ends with a STATUS line" sh -c "printf '%s' '$gstatus' | grep -qE '^STATUS=(OK|THROTTLE|SQUEEZE|BLOCKED|UNKNOWN)'"
   echo "     $gstatus"
   case $gstatus in

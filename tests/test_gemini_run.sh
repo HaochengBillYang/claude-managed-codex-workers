@@ -12,6 +12,7 @@ bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 
 # Isolate from real agy / user home.
 export HOME="$TEMP/home"
+unset GEMINI_USAGE_FILE
 mkdir -p "$TEMP/bin" "$HOME"
 
 # Also place a failing agy in PATH so gemini-usage.sh never hits any real binary.
@@ -22,7 +23,7 @@ exit 1
 EOF
 chmod +x "$TEMP/bin/agy"
 
-stub() { printf '#!/bin/bash\nif { [ "${1:-}" = "--print" ] && [ "${2:-}" = "/usage" ]; } || [ "${1:-}" = usage ]; then exit 0; fi\n%s\n' "$2" > "$TEMP/bin/$1"; chmod +x "$TEMP/bin/$1"; }
+stub() { printf '#!/bin/bash\nif { [ "${1:-}" = "--print" ] && [ "${2:-}" = "/usage" ]; } || [ "${1:-}" = usage ]; then if [ -n "${USAGE_MARKER:-}" ]; then : > "$USAGE_MARKER"; fi; exit 0; fi\n%s\n' "$2" > "$TEMP/bin/$1"; chmod +x "$TEMP/bin/$1"; }
 stub ok '
 echo "{\"event\":\"init\",\"conversation_id\":\"c1\",\"init\":{\"model\":\"gemini-4-hydrogen-low\"}}"
 echo "{\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"2\"}}"
@@ -148,6 +149,15 @@ DATE_COUNTER="$TEMP/date-counter" PATH="$TEMP/fakedate:$PATH" AGY_BIN="$TEMP/bin
 expect 'a clock jump (Mac asleep) is not counted as silence' \
   "$(jq -r '"\(.status) \(.failure)"' "$TEMP/runs-slept"/*.json)" 'done null'
 if ls "$TEMP"/*.stalled >/dev/null 2>&1; then bad 'stall markers left behind'; else ok 'no stall markers left behind'; fi
+
+echo '== gemini-run.sh refreshes live usage after a run'
+mkdir -p "$HOME/.claude"
+now=$(date +%s)
+reset=$(date -u -r "$(( now + 3600 ))" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$(( now + 3600 ))" +%Y-%m-%dT%H:%M:%SZ)
+printf '{"updated":%s,"buckets":[{"window":"5h","remaining_fraction":1,"reset_time":"%s"},{"window":"weekly","remaining_fraction":1,"reset_time":"%s"}]}\n' \
+  "$now" "$reset" "$reset" > "$HOME/.claude/gemini-usage.json"
+USAGE_MARKER="$TEMP/usage-after-run" run_stub usage ok >/dev/null 2>&1
+if [[ -f $TEMP/usage-after-run ]]; then ok 'the trailing usage query bypasses a fresh snapshot'; else bad 'the trailing usage query bypasses a fresh snapshot'; fi
 
 echo '== gemini-run.sh sandbox mode arguments'
 export ARGS_OUT="$TEMP/args-ro.txt"
@@ -313,6 +323,16 @@ WHERE_OUT="$TEMP/where.out" AGY_BIN="$TEMP/bin/where" CODEX_RUNS_DIR="$TEMP/runs
 expect 'agy runs with the physical workdir as $PWD' "$(cat "$TEMP/where.out" 2>/dev/null)" "$(cd "$TEMP/realdir" && pwd -P)"
 expect 'the run record keeps the workdir as given' "$(jq -r .workdir "$TEMP/runs-w"/*.json)" "$TEMP/linkdir"
 fi
+
+echo '== gemini-run.sh never opens a login tab'
+printf '#!/bin/bash\necho "$1" >> "%s"\n' "$TEMP/opened" > "$TEMP/bin/open"; chmod +x "$TEMP/bin/open"
+stub login 'trap '\''echo "Error: authentication interrupted." >&2; exit 1'\'' TERM
+open "https://accounts.google.com/o/oauth2/auth?x=1"
+_n=0; while [ $_n -lt 100 ]; do sleep 0.1; _n=$((_n+1)); done  # bounded: ~10 s
+exit 1'
+export PATH="$TEMP/bin:$PATH"
+expect 'a run that cannot sign in is recorded as a failed error' "$(run_case nl login)" 'failed error'
+if [ ! -e "$TEMP/opened" ]; then ok 'the login URL never reaches the system open'; else bad 'the login URL reached the system open'; fi
 
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

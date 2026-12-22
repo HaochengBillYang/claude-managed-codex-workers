@@ -53,10 +53,18 @@ Branch: `windows`. Goal: the same Claude ⇄ Codex setup (see `setup.md`) works 
 - `test_gemini_*.sh` run on Windows again. The test stub now answers `agy usage` too (it used to hang the watchdog test for 30 s and overwrite the argument checks). The symlinked-workdir case is skipped where `ln -s` makes a copy (Git Bash without Windows symlinks).
 - **Pulling `windows` onto a `main` checkout:** `main` has no `.gitattributes`, so with `core.autocrlf=true` the `.sh` files that `main` and `windows` share stay CRLF after `git checkout windows`, and Git Bash rejects them. Use a fresh clone, or, with nothing uncommitted, `git rm -q --cached -r . && git reset -q --hard`.
 
+## Sync with `main` (2026-12-21)
+`origin/main` (d1aa719) was merged into `windows`. What needed Windows work:
+- **Shared usage cache** (`usage-cache.sh`, `gemini-usage.sh`): `main`'s cache, lock and time limit now wrap this branch's free `agy usage --json` call (with the `/usage` fallback). The cache accepts a tier with only a weekly window. There is no fallback call after a timeout or a failed sign-in. With no cache yet, a check waits up to 10 s for `agy.exe` (4 s elsewhere), or `codex-queue.sh` would see UNKNOWN and skip Gemini. A rename onto a cache file is retried briefly, because Windows refuses it while `jq.exe` has the file open.
+- **No login tabs** (`no-browser/`): `main` blocks macOS `open`; `agy.exe` uses `rundll32 url.dll,FileProtocolHandler` instead, so `rundll32.bat` blocks that, and ends `agy.exe` at once on a Google login URL. Checked with a stand-in `agy.exe`, not with a real signed-out agy.
+- **Line endings:** `no-browser/open` has no `.sh` extension, so `.gitattributes` names it; otherwise a Windows checkout gives it CRLF.
+- **Colab runners:** the watchdogs work as written under Git Bash. Fixed around them: `/content/...` arguments are no longer rewritten to `C:/Program Files/Git/content/...`, jq output has no CR, and the live-log relay strips CR so the markers match. `test_colab_*.sh` now run on Windows.
+- Plugin 0.3.3.
+
 ## Backlog: Colab / Kaggle lanes (set up later)
-These came from `main` unported. They are optional, and the Codex lane does not need them.
-- **Colab** (`colab-llm.sh`, `colab-gpu.sh`, `colab-common.sh`, `colab-usage.py`): needs a `colab_cli` Python environment and Google sign-in. Check the Python path (`COLAB_PYTHON`) and its quoting under Git Bash, then un-skip `test_colab_*.sh`.
+They are optional, and the Codex lane does not need them.
+- **Colab** (`colab-llm.sh`, `colab-gpu.sh`, `colab-common.sh`, `colab-usage.py`): the runners pass their stub tests on Windows (2026-12-21), but have never run against the real Colab CLI here. That needs a `colab_cli` Python environment and Google sign-in. Check the Python path (`COLAB_PYTHON`) and its quoting under Git Bash.
 - **Kaggle** (`kaggle-*.sh`): needs the `kaggle` CLI and a token (`KAGGLE_TOKEN_CMD`). Check its `date`/`stat` use and its CRLF output, then un-skip `test_kaggle_*.sh`.
-- Until then, `tests/review.sh` prints `SKIP … (Windows backlog)` for these four suites. CI (ubuntu and macOS) still runs them.
+- Until then, `tests/review.sh` prints `SKIP … (Windows backlog)` for the two Kaggle suites. CI (ubuntu and macOS) still runs them.
 - Known from `main`, not Windows-specific: `codex-usage.sh` lists session files with word splitting, so a `$HOME` containing spaces hides snapshots (STATUS=UNKNOWN). This machine's home path has no spaces; fix it upstream.
 - Local-only issue: Ruby 3.4 with both minitest 5 and 6 plus `minitest-mock` fails `test/test_rate_limiter.rb` on load. That is the environment, not the port (see setup.md).

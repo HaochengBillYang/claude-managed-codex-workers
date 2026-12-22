@@ -160,7 +160,7 @@ fi
 mkdir -p -- "$out_path" || exit 1
 
 live_log="$out_path/live.log"
-: > "$live_log" || exit 1
+: >> "$live_log" || exit 1
 
 mkdir -p -- "$RUNS_DIR" || exit 1
 timestamp=$(date '+%Y%m%d-%H%M%S %s') || exit 1
@@ -208,19 +208,24 @@ allocating=no
 
 stop_session() {
   if [ "$session_created" = yes ] || [ "$allocating" = yes ]; then
+    colab_stop_own "$SESSION" "colab-gpu" || true
     session_created=no
     allocating=no
-    colab_stop_own "$SESSION" "colab-gpu" || true
   fi
 }
 
 cleanup() {
+  colab_kill_children
   job_live_log_wait
   stop_session
   rm -rf -- "$work_tmp"
 }
 
 on_signal() {
+  if [ "$COLAB_STARTING" = yes ]; then
+    COLAB_INTERRUPTED=yes
+    return
+  fi
   if [ "$LIVE_LOG_STARTING" = yes ]; then
     LIVE_LOG_INTERRUPTED=yes
     return
@@ -350,6 +355,7 @@ EOF
 
 # Allocate a named Colab session with timeout watchdog and retries.
 allocating=yes
+colab_live_phase "allocating $MODEL (session $SESSION)"
 colab_new_with_retry "$SESSION" "$work_tmp/new.log" "colab-gpu" ${ACCEL_FLAGS[@]+"${ACCEL_FLAGS[@]}"}
 new_rc=$?
 allocating=no
@@ -370,7 +376,11 @@ os.makedirs(os.path.join(root, "in"), exist_ok=True)
 os.makedirs(os.path.join(root, "out"), exist_ok=True)
 print("@@" + "COLAB_GPU_READY@@", flush=True)
 EOF
-colab_run "$COLAB" exec -s "$SESSION" -f "$prep_py" --timeout 120 > "$work_tmp/prep.log" 2>&1
+prep_silence=${COLAB_PREP_SILENCE:-180}
+io_limit=${COLAB_IO_LIMIT:-1800}
+colab_live_phase 'preparing the VM'
+colab_run "$work_tmp/prep.log" silence "$prep_silence" exec -s "$SESSION" -f "$prep_py" --timeout 120
+colab_fail_if_stalled colab-gpu prep "$work_tmp/prep.log" silence "$prep_silence"
 if ! grep -q '^@@COLAB_GPU_READY@@' "$work_tmp/prep.log"; then
   printf 'colab-gpu: could not prepare /content/job on the VM:\n' >&2
   tail -10 "$work_tmp/prep.log" >&2
@@ -382,7 +392,14 @@ if ! grep -q '^@@COLAB_GPU_READY@@' "$work_tmp/prep.log"; then
 fi
 
 if [ "$has_in" = yes ]; then
-  if ! colab_run "$COLAB" upload -s "$SESSION" "$work_tmp/in.tgz" /content/job/in.tgz >"$work_tmp/upload_in.log" 2>&1; then
+  input_size=$(wc -c < "$work_tmp/in.tgz" | LC_ALL=C awk '{
+    if ($1 >= 1000000) printf "%.3g MB", $1 / 1000000
+    else if ($1 >= 1000) printf "%.3g KB", $1 / 1000
+    else printf "%d B", $1
+  }')
+  colab_live_phase "uploading inputs ($input_size)"
+  if ! colab_run "$work_tmp/upload_in.log" wall "$io_limit" upload -s "$SESSION" "$work_tmp/in.tgz" /content/job/in.tgz; then
+    colab_fail_if_stalled colab-gpu 'input upload' "$work_tmp/upload_in.log" wall "$io_limit"
     cat "$work_tmp/upload_in.log" >&2
     stop_session
     FAILURE=error
@@ -392,7 +409,8 @@ if [ "$has_in" = yes ]; then
   fi
 fi
 
-if ! colab_run "$COLAB" upload -s "$SESSION" "$script_path" "/content/job/$script_base" >"$work_tmp/upload_script.log" 2>&1; then
+if ! colab_run "$work_tmp/upload_script.log" wall "$io_limit" upload -s "$SESSION" "$script_path" "/content/job/$script_base"; then
+  colab_fail_if_stalled colab-gpu 'script upload' "$work_tmp/upload_script.log" wall "$io_limit"
   cat "$work_tmp/upload_script.log" >&2
   stop_session
   FAILURE=error
@@ -402,10 +420,13 @@ if ! colab_run "$COLAB" upload -s "$SESSION" "$script_path" "/content/job/$scrip
 fi
 
 exec_log="$work_tmp/exec.log"
-colab_exec_logged "$exec_log" '^@@COLAB_GPU_(EXIT|OUT)@@' -s "$SESSION" -f "$driver_py" --timeout "$TIMEOUT"
+exec_limit=$(colab_exec_limit "$TIMEOUT")
+colab_live_phase running
+colab_exec_logged "$exec_log" '^@@COLAB_GPU_(EXIT|OUT)@@' "$exec_limit" -s "$SESSION" -f "$driver_py" --timeout "$TIMEOUT"
 exec_rc=$?
 
 cp -- "$exec_log" "$out_path/colab.log" 2>/dev/null || :
+colab_fail_if_stalled colab-gpu job "$exec_log" silence "$exec_limit"
 
 script_rc=$(sed -n 's/^@@COLAB_GPU_EXIT@@ \(-*[0-9][0-9]*\)$/\1/p' "$exec_log" | tail -n 1)
 if [ -z "$script_rc" ]; then
@@ -419,7 +440,8 @@ if [ -z "$script_rc" ]; then
 fi
 
 download_ok=yes
-if ! colab_run "$COLAB" download -s "$SESSION" /content/job/out.tgz "$work_tmp/out.tgz" >/dev/null 2>"$work_tmp/download.err"; then
+if ! colab_run "$work_tmp/download.err" wall "$io_limit" download -s "$SESSION" /content/job/out.tgz "$work_tmp/out.tgz"; then
+  colab_fail_if_stalled colab-gpu download "$work_tmp/download.err" wall "$io_limit"
   download_ok=no
 elif ! tar -xzf "$work_tmp/out.tgz" -C "$out_path" 2>>"$work_tmp/download.err"; then
   download_ok=no

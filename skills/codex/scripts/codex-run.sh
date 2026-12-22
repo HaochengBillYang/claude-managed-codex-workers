@@ -1,5 +1,5 @@
 #!/bin/bash
-# Usage: codex-run.sh <low|medium|high> <read-only|workspace-write> <workdir> <brief-file> (model: $CODEX_MODEL, default gpt-6.2-sol)
+# Usage: codex-run.sh <low|medium|high> <read-only|workspace-write> <workdir> <brief-file> (model: $CODEX_MODEL, default gpt-6.3-astra)
 set -u
 
 # Works on macOS and on Windows under Git Bash (MSYS).
@@ -58,7 +58,7 @@ write_record() {
   MSYS2_ARG_CONV_EXCL='*' "$JQ" -n \
     --arg id "$id" --arg name "$name" --arg batch "$BATCH" \
     --arg brief "$brief_path" --arg workdir "$workdir_path" \
-    --arg effort "$EFFORT" --arg model "${CODEX_MODEL:-gpt-6.2-sol}" \
+    --arg effort "$EFFORT" --arg model "${CODEX_MODEL:-gpt-6.3-astra}" \
     --arg sandbox "$SB" --argjson pid "$child_pid" \
     --arg status "$1" --argjson exit_code "$2" \
     --argjson started_at "$started_at" --argjson ended_at "$3" \
@@ -132,7 +132,7 @@ on_signal() {
 }
 trap on_signal INT TERM HUP
 
-"$CODEX" exec --json -m "${CODEX_MODEL:-gpt-6.2-sol}" -c "model_reasoning_effort=\"$EFFORT\"" "${SBARGS[@]}" \
+"$CODEX" exec --json -m "${CODEX_MODEL:-gpt-6.3-astra}" -c "model_reasoning_effort=\"$EFFORT\"" "${SBARGS[@]}" \
   --skip-git-repo-check -C "$codex_workdir" -o "$codex_result" - \
   < "$BRIEF" > "$BRIEF.events.jsonl" 2> "$BRIEF.log" &
 child_pid=$!

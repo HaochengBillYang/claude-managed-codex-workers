@@ -4,7 +4,7 @@ Last updated: 2026-11-21. Source of truth if a chat is lost or compacted.
 
 ## Roles
 - **Claude (Opus 5.5, Claude Code)** — project manager: scoping, system design, taste/UX calls, writing briefs, reviewing all output, final verdict. Never delegates a decision.
-- **Codex (GPT-6.2-Sol, local Codex CLI)** — worker: implementation to spec, writing/running tests, mechanical refactors, GUI/computer-use. Effort `low` by default, `medium` for multi-file/debugging. The owner-approved exception allows `high` for long-form writing (book chapters).
+- **Codex (GPT-6.3-Astra, local Codex CLI)** — worker: implementation to spec, writing/running tests, mechanical refactors, GUI/computer-use. Effort `low` for everything; `high` only for a hard problem that `low` already failed on (be very stingy, see the skill). The owner-approved exception allows `high` for long-form writing (book chapters).
 
 ## Components
 | What | Where |
@@ -101,7 +101,7 @@ Codex writes rate limits into every session log (`~/.codex/sessions/**/*.jsonl`,
 ## New machine
 1. Install Claude Code and either the ChatGPT desktop app (it bundles Codex) or the standalone `codex` CLI. Sign in to Codex once.
 2. `git clone https://github.com/HaochengBillYang/claude-managed-codex-workers.git && cd claude-managed-codex-workers && ./install.sh`. This installs the skill, the permission rules and the plugin (user scope); `--no-plugin` skips the plugin.
-3. Check the model: run `~/.claude/skills/codex/scripts/codex-usage.sh` after one Codex run, and look in `~/.codex/models_cache.json` for `gpt-6.2-sol`. The wrapper defaults to `gpt-6.2-sol`. If the account lacks it, set `CODEX_MODEL` to an available model before running the wrapper.
+3. Check the model: run `~/.claude/skills/codex/scripts/codex-usage.sh` after one Codex run, and look in `~/.codex/models_cache.json` for `gpt-6.3-astra`. The wrapper defaults to `gpt-6.3-astra`. If the account lacks it, set `CODEX_MODEL` to an available model before running the wrapper.
 4. GUI: in the Codex app, go to Settings → Computer Use → Always-allowed. Add Calculator and Google Chrome (or type `@Computer open <App>` and choose **Always allow**). Grant macOS Accessibility and Screen Recording to "Codex Computer Use". Smoke test: ask Claude to have Codex compute 1234 × 56 in Calculator (expected 69,104).
    Then verify the whole setup: `tests/e2e.sh --gui` (one real Codex run, plus one GUI run; about 1-2% of the 5h window).
 5. Optional: tell Claude about the delegation preference so it is saved to memory. The skill's description already makes Claude pick it up.

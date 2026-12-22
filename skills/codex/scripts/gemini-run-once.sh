@@ -140,7 +140,9 @@ on_signal() {
 trap on_signal INT TERM HUP
 
 # cd -P: agy compares resolved write targets with the workspace path, so the workspace must be physical (macOS /var -> /private/var).
-(cd -P "$DIR" && exec "$AGY" --print "$prompt" --model "$MODEL" --sandbox \
+# no-browser/open: a failed token refresh must fail the run, never open a login tab.
+NO_BROWSER=$(cd "$(dirname "$0")" && pwd)/no-browser
+(cd -P "$DIR" && PATH="$NO_BROWSER:$PATH" && exec "$AGY" --print "$prompt" --model "$MODEL" --sandbox \
   --settings '{"permissions":{"allow":["command(*)"]}}' \
   --output-format stream-json --print-timeout 0 \
   ${MODE_ARGS[@]+"${MODE_ARGS[@]}"}) \
@@ -217,7 +219,7 @@ prune_records
 
 echo "gemini exit=$rc  tokens=$(run_tokens | "$JQ" -r '.total_tokens // "?"' 2>/dev/null | tr -d '\r')  result=$BRIEF.result  log=$BRIEF.log"
 grep -iE 'rate.?limit|usage limit|quota' "$brief_path.log" | tail -3
-"$(dirname "$0")/gemini-usage.sh"
+"$(dirname "$0")/gemini-usage.sh" --live
 # A failed run must fail the exit code even when agy itself exited 0 (e.g. denied actions).
 if [ "$status" = done ]; then exit 0; fi
 [ "$rc" -ne 0 ] && exit "$rc"

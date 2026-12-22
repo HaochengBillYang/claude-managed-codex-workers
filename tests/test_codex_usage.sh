@@ -8,10 +8,11 @@ TEMP=$(mktemp -d /tmp/codex-usage-test.XXXXXX) || exit 1
 trap 'rm -rf -- "$TEMP"' EXIT
 
 export HOME="$TEMP/home" TZ=UTC0 LC_ALL=C
-unset CODEX_RESETS_FILE CODEX_SQUEEZE_MAX
+unset CODEX_RESETS_FILE CODEX_LIMITS_FILE CODEX_SQUEEZE_MAX
 mkdir -p "$HOME/.codex/sessions" "$HOME/.claude" "$TEMP/bin" || exit 1
 SESSION=$HOME/.codex/sessions/x.jsonl
 RESETS=$HOME/.claude/codex-resets.json
+LIMITS=$HOME/.claude/codex-limits.json
 
 # Use a single current timestamp for the fixtures and every invocation.
 USAGE_TEST_NOW=$(/bin/date +%s) || exit 1
@@ -42,11 +43,14 @@ fi
 STUB
 cat > "$TEMP/bin/codex" <<'STUB'
 #!/bin/bash
-touch "$HOME/codex-called"
-exit 1
+printf 'called\n' >> "$HOME/codex-called"
+cat >/dev/null
+if [ -f "$HOME/codex-response" ]; then cat "$HOME/codex-response"; else exit 1; fi
 STUB
 chmod +x "$TEMP/bin/"* || exit 1
-export PATH="$TEMP/bin:$PATH"
+export PATH="$TEMP/bin:$PATH" CODEX_BIN="$TEMP/bin/codex" CODEX_RESETS_WAIT=0
+# The original threshold checks exercise log-only snapshots within the attempt gap.
+printf '%s\n' "$USAGE_TEST_NOW" > "$RESETS.attempt"
 
 PRIMARY_RESET=$((USAGE_TEST_NOW + 2 * 3600))
 WEEKLY_RESET=$((USAGE_TEST_NOW + 18 * 3600 * 7))
@@ -137,7 +141,77 @@ if [[ ${output##*$'\n'} == "STATUS=BLOCKED UNTIL=$PRIMARY_RESET REASON=5h_limit"
 rm -f "$NEWER"
 
 if [[ -e $HOME/codex-called ]]; then
-  bad 'The codex stub was invoked'
+  bad 'The codex stub was invoked during log-only checks within the retry gap'
 fi
+
+cache_fixture() {
+  local updated=$1 primary=$2 weekly=$3 primary_reset=${4:-$PRIMARY_RESET}
+  printf '{"updated":%s,"source":"app-server","limit_id":"codex","primary":{"used_percent":%s,"resets_at":%s,"window_minutes":300},"secondary":{"used_percent":%s,"resets_at":%s,"window_minutes":10080}}\n' \
+    "$updated" "$primary" "$primary_reset" "$weekly" "$WEEKLY_RESET" > "$LIMITS"
+}
+expect_status() {
+  local description=$1 expected=$2 output
+  output=$("$USAGE" 2>&1)
+  if [[ ${output##*$'\n'} == "$expected" ]]; then ok "$description"
+  else bad "$description (got: ${output##*$'\n'})"; fi
+}
+wait_for_attempt() {
+  local expected=$1 i
+  for ((i=0; i<300; i++)); do
+    if [[ -f $HOME/codex-called && $(wc -l < "$HOME/codex-called") -eq $expected && ! -d $RESETS.lock ]]; then return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+# Leave no detached test workers behind, even if an assertion fails.
+cleanup() {
+  local i
+  for ((i=0; i<300; i++)); do
+    [[ ! -d $RESETS.lock ]] && break
+    sleep 0.1
+  done
+  rm -rf -- "$TEMP"
+}
+trap cleanup EXIT
+
+echo '== Live cache selection and background attempts'
+fixture 100 40 || exit 1
+mv "$SESSION" "$SESSION.zst"
+cache_fixture "$USAGE_TEST_NOW" 2 20
+expect_status 'Compressed-only logs use the valid live cache' 'STATUS=OK'
+cache_fixture "$USAGE_TEST_NOW" 100 25 "$PAST_RESET"
+expect_status 'A reset since the cached snapshot counts as zero' 'STATUS=OK'
+rm -f "$LIMITS" "$RESETS.attempt"
+expect_status 'Compressed-only logs without a cache give UNKNOWN' 'STATUS=UNKNOWN'
+if wait_for_attempt 1; then ok 'UNKNOWN starts a background refresh'; else bad 'UNKNOWN starts a background refresh'; fi
+for i in 1 2 3; do expect_status "Failed refresh remains UNKNOWN (poll $i)" 'STATUS=UNKNOWN'; done
+if [[ $(wc -l < "$HOME/codex-called") -eq 1 ]]; then ok 'Repeated polls after failure start only one app-server within 120 s'; else bad 'Repeated polls after failure start only one app-server within 120 s'; fi
+
+# Age the attempt without advancing window clocks, then let the stub answer both caches.
+printf '%s\n' "$(( USAGE_TEST_NOW - 120 ))" > "$RESETS.attempt"
+printf '{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":2,"resetsAt":%s,"windowDurationMins":300},"secondary":{"usedPercent":21,"resetsAt":%s,"windowDurationMins":10080}},"rateLimitResetCredits":{"availableCount":0}}}\n' \
+  "$PRIMARY_RESET" "$WEEKLY_RESET" > "$HOME/codex-response"
+expect_status 'A retry after the gap still answers immediately from available data' 'STATUS=UNKNOWN'
+if wait_for_attempt 2 && jq -e '.primary.used_percent == 2' "$LIMITS" >/dev/null; then
+  ok 'The retry populates live limits without session logs'
+else bad 'The retry populates live limits without session logs'; fi
+expect_status 'The next call reads the populated cache' 'STATUS=OK'
+
+fixture 100 40 || exit 1
+touch -t "$(date -r "$(( USAGE_TEST_NOW - 30 ))" +%Y%m%d%H%M.%S)" "$SESSION"
+cache_fixture "$(( USAGE_TEST_NOW - 60 ))" 2 20
+expect_status 'A newer session log wins over the cache' "STATUS=BLOCKED UNTIL=$PRIMARY_RESET REASON=5h_limit"
+cache_fixture "$USAGE_TEST_NOW" 2 20
+expect_status 'A newer cache wins over the session log' 'STATUS=OK'
+printf '{broken\n' > "$LIMITS"
+expect_status 'Corrupt cache is ignored in favor of the log' "STATUS=BLOCKED UNTIL=$PRIMARY_RESET REASON=5h_limit"
+cache_fixture "$USAGE_TEST_NOW" '"invalid"' 20
+expect_status 'Nonnumeric windows in the cache are ignored' "STATUS=BLOCKED UNTIL=$PRIMARY_RESET REASON=5h_limit"
+cache_fixture "$USAGE_TEST_NOW" 2 20
+# A stale reset cache alone must trigger a shared refresh even with fresh limits.
+printf '{"available":0,"updated":%s}\n' "$(( USAGE_TEST_NOW - 301 ))" > "$RESETS"
+printf '%s\n' "$(( USAGE_TEST_NOW - 120 ))" > "$RESETS.attempt"
+expect_status 'Fresh limits still answer when only resets are stale' 'STATUS=OK'
+if wait_for_attempt 3; then ok 'Stale resets trigger the app-server refresh'; else bad 'Stale resets trigger the app-server refresh'; fi
 echo "== $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]]

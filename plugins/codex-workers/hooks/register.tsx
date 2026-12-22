@@ -208,9 +208,10 @@ export function parseRun(text: string, id: string): RunRecord | undefined {
   }
 }
 
-/** Compact model label for the pane: "gpt-6.2-astra" -> "astra", "gemini-4-hydrogen-low" -> "hyd-low". */
+/** Compact model label for the pane: "gpt-6.3-astra" -> "astra", "gemini-4-hydrogen-low" -> "hyd-low". */
 export function shortModel(model: string): string {
-  if (/^gpt-6\.2-./.test(model)) return model.slice('gpt-6.2-'.length)
+  const codex = model.match(/^gpt-6\.[23]-(.+)$/)
+  if (codex) return codex[1]!
   if (/^gemini-4-hydrogen-./.test(model)) return 'hyd-' + model.slice('gemini-4-hydrogen-'.length)
   return model
 }

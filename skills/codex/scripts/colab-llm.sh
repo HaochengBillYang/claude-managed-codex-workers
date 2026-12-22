@@ -62,6 +62,7 @@ elif [ -n "${COLAB_LLM_MODEL:-}" ]; then
 else
   MODEL=qwen3:14b
 fi
+ACCELERATOR=T4
 
 colab_resolve_bin
 RUNS_DIR=${CODEX_RUNS_DIR:-"$HOME/.claude/codex-runs"}
@@ -129,7 +130,7 @@ name=${in_file##*/}
 name=${name%.jsonl}
 
 live_log="$out_path.live.log"
-: > "$live_log" || exit 1
+: >> "$live_log" || exit 1
 
 mkdir -p -- "$RUNS_DIR" || exit 1
 timestamp=$(date '+%Y%m%d-%H%M%S %s') || exit 1
@@ -145,7 +146,7 @@ write_record() {
   "$JQ" -n \
     --arg id "$id" --arg name "$name" --arg batch "$BATCH" \
     --arg brief "$in_path" --arg workdir "$in_dir" \
-    --arg engine "colab" --arg model "$MODEL" \
+    --arg engine "colab" --arg model "$MODEL" --arg accelerator "$ACCELERATOR" \
     --argjson pid "$$" \
     --arg status "$1" --argjson exit_code "$2" \
     --argjson started_at "$started_at" --argjson ended_at "$3" \
@@ -153,7 +154,7 @@ write_record() {
     --argjson prompts "$prompt_count" --argjson answered "$answered_count" \
     --arg out "$out_path" --arg live_log "$live_log" \
     '{
-      $id, $name, $batch, $brief, $workdir, $engine, $model, $pid,
+      $id, $name, $batch, $brief, $workdir, $engine, $model, $accelerator, $pid,
       $status, $exit_code, $started_at, $ended_at,
       failure: (if $failure == "" then null else $failure end),
       $prompts, $answered, $out, $live_log
@@ -179,19 +180,24 @@ allocating=no
 
 stop_session() {
   if [ "$session_created" = yes ] || [ "$allocating" = yes ]; then
+    colab_stop_own "$SESSION" "colab-llm" || true
     session_created=no
     allocating=no
-    colab_stop_own "$SESSION" "colab-llm" || true
   fi
 }
 
 cleanup() {
+  colab_kill_children
   job_live_log_wait
   stop_session
   rm -rf -- "$work_tmp"
 }
 
 on_signal() {
+  if [ "$COLAB_STARTING" = yes ]; then
+    COLAB_INTERRUPTED=yes
+    return
+  fi
   if [ "$LIVE_LOG_STARTING" = yes ]; then
     LIVE_LOG_INTERRUPTED=yes
     return
@@ -378,7 +384,8 @@ EOF
 
 # Allocate a named Colab T4 session with timeout watchdog and retries.
 allocating=yes
-COLAB_RETRY_WAIT=$RETRY_BASE colab_new_with_retry "$SESSION" "$work_tmp/new.log" "colab-llm" --gpu T4
+colab_live_phase "allocating $ACCELERATOR (session $SESSION)"
+COLAB_RETRY_WAIT=$RETRY_BASE colab_new_with_retry "$SESSION" "$work_tmp/new.log" "colab-llm" --gpu "$ACCELERATOR"
 new_rc=$?
 allocating=no
 if [ "$new_rc" -ne 0 ]; then
@@ -390,38 +397,52 @@ fi
 session_created=yes
 
 exec_log="$work_tmp/exec.log"
-colab_exec_logged "$exec_log" '^@@COLAB_LLM_OUT@@' -s "$SESSION" -f "$remote_py" --timeout "$TIMEOUT"
+exec_limit=$(colab_exec_limit "$TIMEOUT")
+# The same remote script prepares the VM and runs the prompts.
+colab_live_phase 'preparing the VM'
+colab_live_phase running
+colab_exec_logged "$exec_log" '^@@COLAB_LLM_OUT@@' "$exec_limit" -s "$SESSION" -f "$remote_py" --timeout "$TIMEOUT"
 exec_rc=$?
+if [ "$COLAB_TIMED_OUT" = yes ]; then
+  colab_report_stall colab-llm job "$exec_log" silence "$exec_limit"
+fi
 stop_session
+
+# Keep the remote log (setup timing, progress, errors) next to the output for diagnosis.
+grep -v '@@COLAB_LLM_OUT@@' "$exec_log" > "$out_path.log" 2>/dev/null || :
 
 # Never trust exec's exit code alone (live: it returned 0 after a remote crash). Collect every
 # marked answer, then build the output in input order; an id with no answer becomes an error line.
-out_tmp="$work_tmp/out.jsonl"
-"$JQ" -Rc 'capture("@@COLAB_LLM_OUT@@ (?<b>[A-Za-z0-9+/=]+)")? | .b | (@base64d | fromjson)?
-  | select(type == "object" and has("id"))' "$exec_log" > "$work_tmp/got.jsonl" 2>/dev/null || : > "$work_tmp/got.jsonl"
-"$JQ" -Rc --slurpfile got "$work_tmp/got.jsonl" --arg err "no answer: the remote run ended early (colab exec rc=$exec_rc)" '
-  fromjson | .id as $id | (first($got[] | select(.id == $id)) // {id: $id, error: $err})' "$in_path" > "$out_tmp" || {
+save_answers() {
+  local out_tmp="$work_tmp/out.jsonl"
+  "$JQ" -Rc 'capture("@@COLAB_LLM_OUT@@ (?<b>[A-Za-z0-9+/=]+)")? | .b | (@base64d | fromjson)?
+    | select(type == "object" and has("id"))' "$exec_log" > "$work_tmp/got.jsonl" 2>/dev/null || : > "$work_tmp/got.jsonl"
+  "$JQ" -Rc --slurpfile got "$work_tmp/got.jsonl" --arg err "no answer: the remote run ended early (colab exec rc=$exec_rc)" '
+    fromjson | .id as $id | (first($got[] | select(.id == $id)) // {id: $id, error: $err})' "$in_path" > "$out_tmp" || return 1
+  answered_count=$("$JQ" -s '[.[] | select(has("response") and (has("error") | not))] | length' "$out_tmp") || answered_count=0
+  cp -- "$out_tmp" "$out_path.tmp" && mv -f -- "$out_path.tmp" "$out_path"
+}
+
+save_rc=0
+save_answers || save_rc=1
+if [ "$COLAB_TIMED_OUT" = yes ]; then
+  FAILURE=stalled
+  write_final_record failed 124
+  prune_records
+  exit 124
+fi
+
+if [ "$save_rc" -ne 0 ]; then
   FAILURE=error
   write_final_record failed 1
   prune_records
   exit 1
-}
-answered_count=$("$JQ" -s '[.[] | select(has("response") and (has("error") | not))] | length' "$out_tmp") || answered_count=0
-
-# Keep the remote log (setup timing, progress, errors) next to the output for diagnosis.
-grep -v '@@COLAB_LLM_OUT@@' "$exec_log" > "$out_path.log" 2>/dev/null || :
+fi
 
 if [ "$answered_count" -lt "$prompt_count" ]; then
   printf 'colab-llm: %s of %s prompt(s) answered; last remote output:\n' "$answered_count" "$prompt_count" >&2
   grep -v '@@COLAB_LLM_OUT@@' "$exec_log" | tail -15 >&2
 fi
-
-cp -- "$out_tmp" "$out_path.tmp" && mv -f -- "$out_path.tmp" "$out_path" || {
-  FAILURE=error
-  write_final_record failed 1
-  prune_records
-  exit 1
-}
 
 if [ "$answered_count" -eq "$prompt_count" ]; then
   FAILURE=

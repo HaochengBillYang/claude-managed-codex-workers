@@ -24,6 +24,7 @@ job_live_log_open() {
       delete ARGV[1]
       delete ARGV[2]
     }
+    { sub(/\r$/, "") }   # a native Windows CLI ends lines with CRLF, which would break the markers
     raw_log != "" { print >> raw_log; fflush(raw_log) }
     $0 !~ marker { print >> live_log; fflush(live_log) }
   ' "$live_log" "$raw_log" <"$fifo" 8>&- &
