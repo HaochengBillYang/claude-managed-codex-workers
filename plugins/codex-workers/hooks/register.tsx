@@ -1850,8 +1850,11 @@ export const register: Register = on => {
       ...usageFooterRows(claude, codex, gemini, nowMs, columns),
       ...computeFooterRows(computeSnapshot, nowMs, columns),
     ]
+    // where-am-i (local plugin, optional): "This conversation" + "Projects" sections at the top; an empty Box without it.
+    const whereAmI = await $.ui.render({ plugin: 'where-am-i', component: 'summary', props: { columns } }).catch(() => null)
     return (
       <Box flexDirection="column">
+        {whereAmI}
         {versionDrift && (
           <Text color="yellow" wrap="truncate-end">
             {`codex-workers ${versionDrift.loaded} loaded, ${versionDrift.installed} installed — run /reload-plugins`}
@@ -1950,7 +1953,9 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    if (e.props.hasSurvey) return next(e)
+    // The band is asked once per plugin (e.plugin): draw only this plugin's row and pass the others on,
+    // or every other plugin's row (e.g. where-am-i) is drawn over with this band.
+    if (e.props.hasSurvey || e.plugin !== 'codex-workers') return next(e)
     const { Box, Text } = $.ui.resolve(e)
     const { workers, now, codex, gemini, claude, versionDrift, queued } = await readRenderState($)
     const row = layoutBand(workers, now, claude, codex, e.props.bodyColumns, versionDrift, queued, gemini)

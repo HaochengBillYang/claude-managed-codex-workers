@@ -130,6 +130,11 @@ export type ComputeUsage = {
 }
 
 declare module 'claude-code' {
+  // offered by the local where-am-i plugin; placed at the top of the workers pane
+  interface PluginComponents {
+    'where-am-i': { summary: { columns: number } }
+  }
+
   interface PluginState {
     'codex-workers': {
       runs: Shaped<WorkersSnapshot>
