@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, SessionUsage } from 'claude-code'
+import type { EngineInterface, Register, RenderElement, SessionUsage } from 'claude-code'
 
 import type {
   ClaudeUsage,
@@ -1643,7 +1643,12 @@ async function refreshClaudeUsage($: EngineInterface, getMeasurement: () => numb
   }
 }
 
+/** How long the workers pane waits for the where-am-i panel, and how long it is left out after a miss. */
+const WHERE_AM_I_LIMIT_MS = 2000
+const WHERE_AM_I_RETRY_MS = 30_000
+
 export const register: Register = on => {
+  let whereAmIRetryAt = -Infinity
   let measurement = 0
   const getMeasurement = () => measurement
 
@@ -1851,7 +1856,17 @@ export const register: Register = on => {
       ...computeFooterRows(computeSnapshot, nowMs, columns),
     ]
     // where-am-i (local plugin, optional): "This conversation" + "Projects" sections at the top; an empty Box without it.
-    const whereAmI = await $.ui.render({ plugin: 'where-am-i', component: 'summary', props: { columns } }).catch(() => null)
+    // A stuck where-am-i must not hold this pane: after the limit, draw without it and leave it out for a while.
+    let whereAmI: RenderElement | null = null
+    if (nowMs >= whereAmIRetryAt) {
+      const panel = $.ui.render({ plugin: 'where-am-i', component: 'summary', props: { columns } }).catch(() => null)
+      const timer = new AbortController()
+      const late = $.clock.sleep(WHERE_AM_I_LIMIT_MS, { signal: timer.signal }).then(() => 'late' as const, () => panel)
+      const answer = await Promise.race([panel, late])
+      timer.abort()
+      if (answer === 'late') whereAmIRetryAt = nowMs + WHERE_AM_I_RETRY_MS
+      else whereAmI = answer
+    }
     return (
       <Box flexDirection="column">
         {whereAmI}

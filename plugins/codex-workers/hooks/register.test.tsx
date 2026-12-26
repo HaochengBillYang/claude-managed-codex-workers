@@ -1,5 +1,6 @@
 import { expect, test } from 'claude-code/testing'
-import type { SessionUsage } from 'claude-code'
+import type { Engine, Plugin } from 'claude-code/testing'
+import type { On, SessionUsage } from 'claude-code'
 import {
   LOG_LINES,
   activityFromEvents,
@@ -2117,3 +2118,179 @@ for (const bashOverride of [false, true]) test(
     // Gemini runs on Windows too: gemini-usage.sh is polled through Git Bash, from USERPROFILE.
     expect(calls).toContainEqual([GIT_BASH, home + '/.claude/skills/codex/scripts/gemini-usage.sh'])
   })
+
+// --- The optional where-am-i panel at the top of the pane, and the band beside another plugin's row ---
+
+const PANEL_NOW = 5000
+const SUMMARY = { plugin: 'where-am-i', component: 'summary' } as const
+
+/** Everything beneath the plugin for a pane with one running worker. `sleeps` holds each wait's length and its release. */
+function panelFixture(rawOn: On) {
+  const on = posixFsHooks(rawOn)
+  const sleeps: { ms: number; release: () => void }[] = []
+  const clock = { now: PANEL_NOW }
+  let tick = () => {}
+  let sleepStarted = () => {}
+  let timerReady = () => {}
+  const firstTimer = new Promise<void>(resolve => { timerReady = resolve })
+  on('command.register', () => ({ value: { command: 'codex-workers' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.usage', () => ({ value: CLAUDE_USAGE }))
+  on('clock.every', () => new Promise<{ value: undefined }>(resolve => {
+    tick = () => resolve({ value: undefined })
+    timerReady()
+  }))
+  on('clock.now', () => ({ value: clock.now * 1000 }))
+  on('clock.sleep', (_, e) => new Promise<{ value: undefined }>(resolve => {
+    sleeps.push({ ms: e.ms, release: () => resolve({ value: undefined }) })
+    sleepStarted()
+  }))
+  on('fs.list', (_, e) => ({
+    value: e.path === '/Users/test/.claude/codex-queue' ? []
+      : [{ name: RUN.id + '.json', kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false }],
+  }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 200, mtimeMs: 0, isLink: false } }))
+  on('fs.read', (_, e) => {
+    if (e.path.endsWith('/.claude-plugin/plugin.json')) return { value: JSON.stringify({ version: '0.3.4' }) }
+    if (e.path === '/Users/test/.claude/plugins/installed_plugins.json') return { value: '{}' }
+    return { value: e.path.endsWith('/' + RUN.id + '.json') ? JSON.stringify(RUN) : '' }
+  })
+  on('fs.write', () => ({ value: undefined }))
+  on('process.run', (_, e) => ({
+    value: {
+      exitCode: 0, stdout: e.argv[0] === '/usr/bin/printenv' ? '/Users/test\n' : '', stderr: '',
+      isStdoutTruncated: false, isStderrTruncated: false,
+    },
+  }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.panes', () => ({ value: [{ id: 'codex-workers', title: 'Codex workers', isShown: true, isFocused: false, isPlaced: true }] }))
+  return {
+    clock, sleeps,
+    nextSleep: () => new Promise<void>(resolve => { sleepStarted = resolve }),
+    async start($: Engine) {
+      await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+      await firstTimer
+      tick()
+    },
+  }
+}
+
+function panelPane(bodyColumns: number) {
+  return {
+    plugin: 'codex-workers', component: 'Pane', requestId: 'codex-workers', surface: 'terminal',
+    props: {
+      title: 'Codex workers', bodyColumns, isFocused: false, placement: 'dock',
+      scroll: { offset: 0, bodyRows: 30 }, view: {},
+    },
+  } as const
+}
+
+type Drawn = { find: (query: { type: string; text?: RegExp }) => Promise<{ text: string } | undefined>; redraw: () => Promise<unknown> }
+
+/** The pane's whole text, once the poll has put the worker's row in it. */
+async function paneText(ui: Drawn) {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if (await ui.find({ type: 'Box', text: /impl/ })) return (await ui.find({ type: 'Box' }))?.text ?? ''
+    await ui.redraw()
+  }
+  throw new Error('The worker row never appeared')
+}
+
+for (const columns of [100, 44]) {
+  test(`the where-am-i panel sits above the unchanged workers pane at width ${columns}`, async ($, rawOn) => {
+    const fixture = panelFixture(rawOn)
+    let isInstalled = false
+    const asked: unknown[] = []
+    rawOn('ui.render', SUMMARY, ($, e, next) => {
+      if (!isInstalled) return next(e)
+      asked.push(e.props)
+      const { Box, Text } = $.ui.resolve(e)
+      return <Box flexDirection="column"><Text>This conversation</Text><Text>Projects</Text></Box>
+    })
+    await fixture.start($)
+    const ui = await $.ui.mount(panelPane(columns))
+    const without = await paneText(ui)
+    expect(without).toMatch(/^WORKERS /)
+    expect(without).toMatch(/impl[\s\S]*USAGE /)
+
+    isInstalled = true
+    await ui.redraw()
+    expect(await paneText(ui)).toBe('This conversationProjects' + without)
+    expect(asked.length > 0).toBe(true)
+    for (const props of asked) expect(props).toEqual({ columns })
+    await ui.unmount()
+  })
+}
+
+test('a where-am-i that never answers is left out after the limit and asked again later', async ($, rawOn) => {
+  const { clock, sleeps, nextSleep, start } = panelFixture(rawOn)
+  let mode: 'answers' | 'hangs' = 'answers'
+  let asks = 0
+  rawOn('ui.render', SUMMARY, ($, e) => {
+    asks += 1
+    if (mode === 'hangs') return new Promise<never>(() => {})
+    const { Text } = $.ui.resolve(e)
+    return <Text>This conversation</Text>
+  })
+  await start($)
+  const ui = await $.ui.mount(panelPane(100))
+  const withPanel = await paneText(ui)
+  expect(withPanel).toMatch(/^This conversationWORKERS /)
+
+  mode = 'hangs'
+  asks = 0
+  sleeps.length = 0
+  const waiting = nextSleep()
+  let isDrawn = false
+  const stuck = ui.redraw().then(() => { isDrawn = true })
+  await waiting
+  expect(sleeps.map(sleep => sleep.ms)).toEqual([2000])
+  expect(isDrawn).toBe(false)
+  sleeps[0]?.release()
+  await stuck
+  expect(await paneText(ui)).toBe(withPanel.replace('This conversation', ''))
+  expect(asks).toBe(1)
+
+  // Within the pause the pane draws at once, without asking or waiting again.
+  clock.now = PANEL_NOW + 29
+  await ui.redraw()
+  expect(asks).toBe(1)
+  expect(sleeps.length).toBe(1)
+  expect(await paneText(ui)).toMatch(/^WORKERS /)
+
+  // After it, a where-am-i that recovered comes back.
+  mode = 'answers'
+  clock.now = PANEL_NOW + 30
+  await ui.redraw()
+  expect(asks).toBe(2)
+  expect(await paneText(ui)).toMatch(/^This conversationWORKERS /)
+  await ui.unmount()
+})
+
+// Runs in its own environment, so it uses nothing from this file.
+const NEIGHBOUR: Plugin = {
+  name: 'where-am-i',
+  register: on => {
+    on('ui.render', { component: 'AbovePrompt' }, async ($, e) => {
+      const { Text } = $.ui.resolve(e)
+      return <Text>neighbour row</Text>
+    })
+  },
+}
+
+test("the band keeps its own row and leaves another plugin's row alone", { plugins: [NEIGHBOUR] }, async ($, rawOn) => {
+  await panelFixture(rawOn).start($)
+  for (const plugin of ['codex-workers', 'where-am-i']) {
+    const ui = await $.ui.mount({
+      plugin, component: 'AbovePrompt', surface: 'terminal',
+      props: {
+        bodyColumns: 100, hasSurvey: false, isCollapsed: false, isWorking: false,
+        maxRows: 4, scroll: { offset: 0, bodyRows: 4 }, view: {},
+      },
+    })
+    const text = (await ui.findAll({ type: 'Text' })).map(item => item.text).join('')
+    expect(text.split('neighbour row').length - 1).toBe(1)
+    expect(text.split('Claude 5h 23%').length - 1).toBe(1)
+    await ui.unmount()
+  }
+})
